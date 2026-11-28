@@ -1,0 +1,101 @@
+From 964393e097c849cff08aa916235f9e56b78076e7 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 04:43:39 -0500
+Subject: [PATCH 21/39] metal: run the depth-mix apply kernel on 1024 threads
+
+Each thread owns at most 3 of the 2304 channels instead of 9, so its
+three loops are a third as long. The FP32 sum order changes.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++2.34% (SE 0.48), decode (10k context) +1.98% (SE 0.13).
+
+Candidate: fable-006-wide-mix-apply
+Written-by: Claude Fable 5.2 (Anthropic)
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 41 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  |  7 +++-
+ 2 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index a6910597d..2b089fabe 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -163,6 +163,47 @@ kernel void ink_mix_pair_apply(device const float* blocks [[buffer(0)]], device
+     }
+ }
+ 
++// ink_mix_pair_apply on a 1024-thread group: each thread owns at most three channels instead of nine, so the score,
++// mix and norm loops are a third as long. The three whole-vector sums are reduced in a different order (stride 1024,
++// 32 SIMD-group partials); the per-channel mix and scale expressions are unchanged.
++kernel void ink_mix_pair_apply_wide(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float2* scores [[buffer(2)]], device float* out [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    device const float* nw0 [[buffer(7)]], device const float* nw1 [[buffer(8)]], device const float* nw2 [[buffer(9)]],
++    constant int& norm [[buffer(10)]], device const float* queries [[buffer(11)]],
++    uint q [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float prob[8], sh[32];
++    device const float* w = queries + size_t(q) * INK_D;
++    float css = 0.0f, cdt = 0.0f;
++    for (uint d = tid; d < INK_D; d += 1024) { float v = cur[d]; css += v*v; cdt += v*w[d]; }
++    float cinv = rsqrt(ops_tg_sum(css, sh, tid, 1024) / float(INK_D) + INK_RMS_EPS);
++    float cscore = ops_tg_sum(cdt, sh, tid, 1024) * cinv * (1.0f / 48.0f);
++    if (!tid) {
++        device const float2* a = scores + q*8;
++        float mx = -1e30f, sum = 0.0f;
++        for (int s=0; s<=nb; ++s) mx = max(mx, s == nb ? cscore : a[s].y);
++        for (int s=0; s<=nb; ++s) { prob[s] = exp((s == nb ? cscore : a[s].y)-mx); sum += prob[s]; }
++        float isum = 1.0f / sum;
++        for (int s=0; s<=nb; ++s) prob[s] *= isum * (s == nb ? cinv : a[s].x);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device float* dst = out + size_t(q)*INK_D;
++    float ss = 0.0f;
++    for (uint d=tid; d<INK_D; d+=1024) {
++        float v = 0.0f;
++        for (int s=0; s<=nb; ++s) {
++            device const float* x = s == nb ? cur : blocks + size_t(boff+s)*stride;
++            v = fma(prob[s], x[d], v);
++        }
++        dst[d] = v; if (norm) ss += v*v;
++    }
++    if (norm) {
++        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 1024) / float(INK_D) + INK_RMS_EPS);
++        device const float* nw = q == 0 ? nw0 : q == 1 ? nw1 : nw2;
++        for (uint d=tid; d<INK_D; d+=1024) dst[d] = dst[d]*inv*nw[d];
++    }
++}
++
+ kernel void ink_attn_res_mix(
+     device const float* blocks_buf [[buffer(0)]],
+     device const float* cur_buf    [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 84bfebdf5..861850060 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -209,7 +209,7 @@ struct InkMetalRunner {
+     mtl::Buffer b_msgs;                    // [4, max_batch, 2304]
+     mtl::Buffer b_mix_scores;              // three parts (attention mix, MLP mix, message mix) of [4 queries, 8 states] float2
+     static constexpr size_t kMixPartBytes = 4 * 8 * 2 * sizeof(float);
+-    mtl::Pipeline p_mix_pair_scores, p_mix_pair_apply;
++    mtl::Pipeline p_mix_pair_scores, p_mix_pair_apply, p_mix_pair_apply_wide;
+     mtl::Buffer b_in3;                     // [3, max_batch, 2304] (Q/K/V inputs)
+     mtl::Buffer b_cat, b_ctrl_gate;        // [max_batch, 4608], [max_batch, 64]
+     mtl::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
+@@ -341,6 +341,7 @@ struct InkMetalRunner {
+         p_attn_res_mix_norm   = cx->pipeline(lib_ops, "ink_attn_res_mix_norm");
+         p_mix_pair_scores = cx->pipeline(lib_ops, "ink_mix_pair_scores");
+         p_mix_pair_apply = cx->pipeline(lib_ops, "ink_mix_pair_apply");
++        p_mix_pair_apply_wide = cx->pipeline(lib_ops, "ink_mix_pair_apply_wide");
+         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
+         p_ctrl_cat_down_bf16_m1 = cx->pipeline(lib_ops, "ink_ctrl_cat_down_bf16_m1");
+         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
+@@ -1185,7 +1186,9 @@ struct InkMetalRunner {
+             const auto& a = original.args;
+             mtl::Dispatch d;
+             d.barrier = barrier;
+-            d.p = &p_mix_pair_apply; d.grid[0] = (uint32_t)nq; d.tg[0] = 256;
++            // One 1024-thread group per query when the GPU allows that many threads for the kernel.
++            const bool wide = p_mix_pair_apply_wide.max_threads >= 1024;
++            d.p = wide ? &p_mix_pair_apply_wide : &p_mix_pair_apply; d.grid[0] = (uint32_t)nq; d.tg[0] = wide ? 1024 : 256;
+             d.args = {a[0], a[1], mtl::Arg::B(b_mix_scores, (size_t)part * kMixPartBytes), a[norm ? 6 : 3], mtl::Arg::V(nb),
+                       mtl::Arg::V(block_stride), norm ? mtl::Arg::V(0) : a[8], a[norm ? 3 : 0], a[norm ? 4 : 0], a[norm ? 5 : 0],
+                       mtl::Arg::V(norm), a[2]};

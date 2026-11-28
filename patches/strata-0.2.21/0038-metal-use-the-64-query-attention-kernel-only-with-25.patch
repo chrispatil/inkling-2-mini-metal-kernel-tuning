@@ -1,0 +1,39 @@
+From ec71ced795d241bbb7bd3e64f36b96e115a4cfee Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:14:51 -0500
+Subject: [PATCH 38/39] metal: use the 64-query attention kernel only with 256+
+ threads
+
+Fall back to the 32-query kernel (and its Q padding) when the pipeline
+grants fewer than 256 threads per threadgroup. Portability only: same
+kernel on the M3 Max.
+No speed change intended; measured flat within noise.
+
+Candidate: neon-056-pf64-max-threads-guard
+Written-by: Gemini 4 Neon (Google)
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 36abe380b..34699b2a5 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1549,7 +1549,7 @@ struct InkMetalRunner {
+                 }
+ 
+                 if (fuse_qrsg) {
+-                    const bool use_pf64_q = (!is_swa && M >= 64);
++                    const bool use_pf64_q = (!is_swa && M >= 64 && p_mpp_relpos_gqa_pf64.max_threads >= 256);
+                     const int M_pad_q = use_pf64_q ? ((M + 63) & ~63) : ((M + 31) & ~31);
+                     const float sc_q = 1.0f / std::sqrt((float)c.head_dim);
+                     mtl::Dispatch dqr;
+@@ -1632,7 +1632,7 @@ struct InkMetalRunner {
+                         for (int m = 1; m < M; ++m) if (step.pos[m] != step.pos[0] + m) { use_mpp_attn = false; break; }
+                     }
+                     if (use_mpp_attn) {
+-                        const bool use_pf64 = (!is_swa && M >= 64);
++                        const bool use_pf64 = (!is_swa && M >= 64 && p_mpp_relpos_gqa_pf64.max_threads >= 256);
+                         const int M_pad = use_pf64 ? ((M + 63) & ~63) : ((M + 31) & ~31);
+                         const float sc = 1.0f / std::sqrt((float)c.head_dim);
+                         if (!fuse_qrsg) {

@@ -1,0 +1,138 @@
+From ab251c974f8c5bb4cf77a28d71039d7a11e7f1c6 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 14:30:48 -0500
+Subject: [PATCH 31/39] metal: fuse prefill controller cat-RMS with the FP16
+ convert
+
+The cat-RMS kernel and the following FP32-to-FP16 convert become one
+kernel with one barrier for the RMS sums; no FP32 cat buffer is written.
+Same arithmetic.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.70% (SE
+0.09).
+
+Candidate: neon-028-mpp-ctrl-cat-rms-f16
+Written-by: Gemini 4 Neon (Google)
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 42 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 13 ++++--
+ 2 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 9b3de70ad..17b808582 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -400,6 +400,48 @@ kernel void ink_mpp_split_kv_dyn(
+     }
+ }
+ 
++// Fused controller cat-RMS directly to FP16 for MPP down GEMM (eliminates b_cat FP32 write/read + push_f32_to_f16!)
++// grid (M, 1, 1), 256 threads
++kernel void ink_mpp_ctrl_cat_rms_f16(
++    device const float* cur_buf [[buffer(0)]],
++    device const float* msg_buf [[buffer(1)]],
++    device half* cat_f16_out    [[buffer(2)]],
++    uint m   [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float sh[2][8];
++    device const float* cp = cur_buf + (size_t)m * 2304;
++    device const float* mp = msg_buf + (size_t)m * 2304;
++    float cvals[9], mvals[9];
++    float ssc = 0.0f, ssm = 0.0f;
++    for (uint i = 0u; i < 9u; ++i) {
++        const uint d = i * 256u + tid;
++        const float cv = cp[d], mv = mp[d];
++        cvals[i] = cv; mvals[i] = mv;
++        ssc += cv * cv;
++        ssm += mv * mv;
++    }
++    const float sc = simd_sum(ssc);
++    const float sm = simd_sum(ssm);
++    if ((tid & 31u) == 0u) {
++        sh[0][tid >> 5] = sc;
++        sh[1][tid >> 5] = sm;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float tot_c = 0.0f, tot_m = 0.0f;
++    for (int i = 0; i < 8; ++i) {
++        tot_c += sh[0][i];
++        tot_m += sh[1][i];
++    }
++    const float invc = rsqrt(tot_c / 2304.0f + 1e-6f);
++    const float invm = rsqrt(tot_m / 2304.0f + 1e-6f);
++    device half* dst = cat_f16_out + (size_t)m * 4608;
++    for (uint i = 0u; i < 9u; ++i) {
++        const uint d = i * 256u + tid;
++        dst[d] = half(cvals[i] * invc);
++        dst[2304u + d] = half(mvals[i] * invm);
++    }
++}
++
+ // Fused controller apply + RMSNorm reading concatenated [gain(2304), forget(2304)] (stride=4608)!
+ // grid (M, 1, 1), 256 threads
+ kernel void ink_mpp_ctrl_fuse_gf_norm(
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 71273c552..2c31f83a0 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -112,7 +112,7 @@ struct InkMetalRunner {
+     // Metal 4 MPP Neural Accelerator pipelines (active when lib_mpp >= 0)
+     mtl::Pipeline p_mpp_f32_to_f16, p_mpp_bf16_to_f16, p_mpp_q8_to_f16, p_mpp_sk_to_f16;
+     mtl::Pipeline p_mpp_mm_16_64, p_mpp_mm_32_64, p_mpp_mm_64_64, p_mpp_mm_64_128, p_mpp_mm_128_64;
+-    mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
++    mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_cat_f16, p_mpp_ctrl_fuse_gf;
+     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_gather;
+     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128, 4=8]
+     mtl::Pipeline p_mpp_moe_gu_dir[3][5], p_mpp_moe_dn_dir[3][5];
+@@ -667,6 +667,7 @@ struct InkMetalRunner {
+             p_mpp_mm_128_64     = cx->pipeline(lib_mpp, "ink_mpp_mm_f16_128_64_4");
+             p_mpp_split_qrsg    = cx->pipeline(lib_mpp, "ink_mpp_split_qrsg");
+             p_mpp_split_kv      = cx->pipeline(lib_mpp, "ink_mpp_split_kv_dyn");
++            p_mpp_ctrl_cat_f16  = cx->pipeline(lib_mpp, "ink_mpp_ctrl_cat_rms_f16");
+             p_mpp_ctrl_fuse_gf  = cx->pipeline(lib_mpp, "ink_mpp_ctrl_fuse_gf_norm");
+             p_mpp_moe_plan       = cx->pipeline(lib_mpp, "ink_mpp_moe_plan");
+             p_mpp_moe_gather     = cx->pipeline(lib_mpp, "ink_mpp_moe_gather");
+@@ -1278,6 +1279,7 @@ struct InkMetalRunner {
+                 const char* nnames[3] = {"q_input_norm.weight", "k_input_norm.weight", "v_input_norm.weight"};
+                 const InkTensorInfo* cd_view[3] = {ctrl_down_view(cnames[0]), ctrl_down_view(cnames[1]), ctrl_down_view(cnames[2])};
+                 const bool fuse_cd = cd_view[0] && cd_view[1] && cd_view[2];
++                const bool mpp_cat_f16 = (M > 8 && use_mpp && use_mpp_trunk_f16);
+                 for (int j = 0; j < 3; ++j) {
+                     const size_t src_off = is_swa ? 0 : ((size_t)j * M_stride * 4);
+                     const size_t moff = (size_t)j * M_stride * 4;
+@@ -1291,6 +1293,10 @@ struct InkMetalRunner {
+                         d.args = {mtl::Arg::B(b_in3, src_off), mtl::Arg::B(b_msgs, moff), mtl::Arg::B(cd_view[j]->exact_bf16),
+                                   mtl::Arg::B(b_ctrl_gate, (size_t)j * (size_t)M * c.gate_rank * 4),
+                                   mtl::Arg::B(b_mix_rms), mtl::Arg::V(rix)};
++                    } else if (mpp_cat_f16) {
++                        const size_t xoff = (size_t)j * (size_t)M * 2 * D * 2;
++                        d.p = &p_mpp_ctrl_cat_f16; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
++                        d.args = {mtl::Arg::B(b_in3, src_off), mtl::Arg::B(b_msgs, moff), mtl::Arg::B(b_mpp_x_f16, xoff)};
+                     } else {
+                         d.p = &p_ctrl_cat; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                         d.args = {mtl::Arg::B(b_in3, src_off), mtl::Arg::B(b_msgs, moff), mtl::Arg::B(b_cat, coff)};
+@@ -1300,7 +1306,6 @@ struct InkMetalRunner {
+                 if (M > 8) {
+                     if (use_mpp && use_mpp_trunk_f16) {
+                         const int ci = ip - c.core_start;
+-                        push_f32_to_f16(ds, mtl::Arg::B(b_cat), mtl::Arg::B(b_mpp_x_f16), 3 * M * 2 * D, true);
+                         for (int j = 0; j < 3; ++j) {
+                             const size_t xoff = (size_t)j * (size_t)M * 2 * D * 2;
+                             const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
+@@ -1772,6 +1777,9 @@ struct InkMetalRunner {
+                         d.args = {mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_msgs, (size_t)3 * M_stride * 4),
+                                   mtl::Arg::B(dv->exact_bf16), mtl::Arg::B(b_ctrl_gate),
+                                   mtl::Arg::B(b_mix_rms), mtl::Arg::V(rix)};
++                    } else if (M > 8 && use_mpp && use_mpp_trunk_f16) {
++                        d.p = &p_mpp_ctrl_cat_f16; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
++                        d.args = {mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_msgs, (size_t)3 * M_stride * 4), mtl::Arg::B(b_mpp_x_f16)};
+                     } else {
+                         d.p = &p_ctrl_cat; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                         d.args = {mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_msgs, (size_t)3 * M_stride * 4), mtl::Arg::B(b_cat)};
+@@ -1781,7 +1789,6 @@ struct InkMetalRunner {
+                 if (M > 8) {
+                     if (use_mpp && use_mpp_trunk_f16) {
+                         const int ci = ip - c.core_start;
+-                        push_f32_to_f16(ds, mtl::Arg::B(b_cat), mtl::Arg::B(b_mpp_x_f16), M * 2 * D, true);
+                         push_mpp_gemm(ds, mtl::Arg::B(w_ctrl_dn_f16[ci][3]), mtl::Arg::B(b_mpp_x_f16),
+                                       mtl::Arg::B(b_ctrl_gate), M, c.gate_rank, 2 * D, c.gate_rank, true);
+                         push_f32_to_f16(ds, mtl::Arg::B(b_ctrl_gate), mtl::Arg::B(b_mpp_x_f16), M * c.gate_rank, true);

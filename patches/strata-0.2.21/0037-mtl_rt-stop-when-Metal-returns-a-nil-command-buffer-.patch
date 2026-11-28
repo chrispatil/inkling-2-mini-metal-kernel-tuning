@@ -1,0 +1,67 @@
+From 48a022a7727f3ace60cef5f0a32a185f12efe114 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 09:20:03 -0500
+Subject: [PATCH 37/39] mtl_rt: stop when Metal returns a nil command buffer or
+ encoder
+
+A nil encoder silently does nothing, so a step could be reported done
+with nothing, or half of its two parts, run. Check them; run_graph_head
+now creates and checks both parts before committing either.
+No speed change intended; measured flat within noise.
+
+Candidate: fable-023-commit-nil-checks
+Written-by: Claude Fable 5.2 (Anthropic)
+---
+ engine/metal/src/mtl_rt.mm | 22 ++++++++++++++++++++--
+ 1 file changed, 20 insertions(+), 2 deletions(-)
+
+diff --git a/engine/metal/src/mtl_rt.mm b/engine/metal/src/mtl_rt.mm
+index 5877b13c7..550a6ac42 100644
+--- a/engine/metal/src/mtl_rt.mm
++++ b/engine/metal/src/mtl_rt.mm
+@@ -456,6 +456,16 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+     }
+ }
+ 
++// A command queue can return no command buffer, and a command buffer no encoder. Messages to a nil encoder do nothing,
++// so the buffer would be committed empty and complete without error: a step that ran nothing, or only one of its two
++// parts, would count as done. Stop the process instead, as for a command buffer that failed.
++static void require_encoder(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
++    if (cb != nil && enc != nil) return;
++    std::fprintf(stderr, "mtl: no %s for a compute step (Metal returned nil); nothing of the step was committed\n",
++                 cb == nil ? "command buffer" : "compute encoder");
++    std::exit(5);
++}
++
+ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
+     // The wait spins on the buffer's status for up to 20 ms before it blocks: waitUntilCompleted's thread wake costs ~0.5 ms
+     // a window (M5 Max, Q2_0 decode: +5% tok/s, same tokens).  STRATA_METAL_SPIN=0: the blocking wait.
+@@ -463,6 +473,7 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++        require_encoder(cb, enc);
+         const size_t nd = std::min(count, ds.size());
+         for (size_t i = 0; i < nd; ++i) {
+             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -491,11 +502,18 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+     while (cut < ds.size() && !ds[cut].barrier) ++cut;
+     if (cut == 0 || cut == ds.size()) return run_graph(ds);
+     @autoreleasepool {
++        // Both command buffers and both encoders exist before anything is encoded or committed, so a step is never
++        // left with one part run and the other missing.
+         id<MTLCommandBuffer> part[2];
++        id<MTLComputeCommandEncoder> penc[2];
+         for (int s = 0; s < 2; ++s) {
+-            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
+             part[s] = [impl_->q commandBufferWithUnretainedReferences];
+-            id<MTLComputeCommandEncoder> enc = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++            penc[s] = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++        }
++        for (int s = 0; s < 2; ++s) require_encoder(part[s], penc[s]);
++        for (int s = 0; s < 2; ++s) {
++            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
++            id<MTLComputeCommandEncoder> enc = penc[s];
+             for (size_t i = begin; i < end; ++i) {
+                 if (i > begin && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                 encode(enc, ds[i]);

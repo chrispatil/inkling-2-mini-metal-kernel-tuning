@@ -1,0 +1,186 @@
+From 4bc0d600c84436739c288421125cf0fb9efff7a7 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 18:12:07 -0500
+Subject: [PATCH 09/39] metal: split single-row AttnRes mix into per-pair
+ threadgroups
+
+One threadgroup per (state, query) for RMS and score, then one per query
+for softmax, mix and norm. Adds grid parallelism; the 256-thread
+reduction order is kept.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++4.59% (SE 0.24), decode (10k context) +3.78% (SE 0.04).
+
+Candidate: astra-023-attnres-pair-groups
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 48 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 34 ++++++++++---
+ 2 files changed, 76 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 7fcdeae9e..6271444d4 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -106,6 +106,54 @@ kernel void ink_embed_q8row(
+ //    out: [n_queries, M, INK_D] F32 (or [M, INK_D] when n_queries==1)
+ //    grid (M, 1, 1), 256 threads
+ // ============================================================================
++// Single-row depth mixing: independent (query,state) groups produce scalar pairs.
++kernel void ink_mix_pair_scores(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float* queries [[buffer(2)]], device float2* scores [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    int s = int(tg.x), q = int(tg.y);
++    device const float* x = s == nb ? cur : blocks + size_t(boff + s) * stride;
++    device const float* w = queries + size_t(q) * INK_D;
++    threadgroup float sh[8];
++    float ss = 0.0f, dt = 0.0f;
++    for (uint d = tid; d < INK_D; d += 256) { float v = x[d]; ss += v*v; dt += v*w[d]; }
++    float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++    float score = ops_tg_sum(dt, sh, tid, 256) * inv * (1.0f / 48.0f);
++    if (!tid) scores[q*8+s] = float2(inv, score);
++}
++
++kernel void ink_mix_pair_apply(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float2* scores [[buffer(2)]], device float* out [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    device const float* nw0 [[buffer(7)]], device const float* nw1 [[buffer(8)]], device const float* nw2 [[buffer(9)]],
++    constant int& norm [[buffer(10)]], uint q [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float prob[8], sh[8];
++    if (!tid) {
++        device const float2* a = scores + q*8;
++        float mx = -1e30f, sum = 0.0f;
++        for (int s=0; s<=nb; ++s) mx = max(mx, a[s].y);
++        for (int s=0; s<=nb; ++s) { prob[s] = exp(a[s].y-mx); sum += prob[s]; }
++        float isum = 1.0f / sum;
++        for (int s=0; s<=nb; ++s) prob[s] *= isum * a[s].x;
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device float* dst = out + size_t(q)*INK_D;
++    float ss = 0.0f;
++    for (uint d=tid; d<INK_D; d+=256) {
++        float v = 0.0f;
++        for (int s=0; s<=nb; ++s) {
++            device const float* x = s == nb ? cur : blocks + size_t(boff+s)*stride;
++            v = fma(prob[s], x[d], v);
++        }
++        dst[d] = v; if (norm) ss += v*v;
++    }
++    if (norm) {
++        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++        device const float* nw = q == 0 ? nw0 : q == 1 ? nw1 : nw2;
++        for (uint d=tid; d<INK_D; d+=256) dst[d] = dst[d]*inv*nw[d];
++    }
++}
++
+ kernel void ink_attn_res_mix(
+     device const float* blocks_buf [[buffer(0)]],
+     device const float* cur_buf    [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index d1ab065db..177c48591 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -204,6 +204,8 @@ struct InkMetalRunner {
+     mtl::Buffer b_prelude;                 // [max_batch, 2304]
+     mtl::Buffer b_bank_blk, b_bank_out;    // cross-pass bank: 1 block + layer 17 output
+     mtl::Buffer b_msgs;                    // [4, max_batch, 2304]
++    mtl::Buffer b_mix_scores;
++    mtl::Pipeline p_mix_pair_scores, p_mix_pair_apply;
+     mtl::Buffer b_in3;                     // [3, max_batch, 2304] (Q/K/V inputs)
+     mtl::Buffer b_cat, b_ctrl_gate;        // [max_batch, 4608], [max_batch, 64]
+     mtl::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
+@@ -325,6 +327,8 @@ struct InkMetalRunner {
+         p_emb_q8       = cx->pipeline(lib_ops, "ink_embed_q8row");
+         p_attn_res_mix        = cx->pipeline(lib_ops, "ink_attn_res_mix");
+         p_attn_res_mix_norm   = cx->pipeline(lib_ops, "ink_attn_res_mix_norm");
++        p_mix_pair_scores = cx->pipeline(lib_ops, "ink_mix_pair_scores");
++        p_mix_pair_apply = cx->pipeline(lib_ops, "ink_mix_pair_apply");
+         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
+         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
+         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
+@@ -485,6 +489,7 @@ struct InkMetalRunner {
+         b_bank_blk  = cx->alloc(2 * MB * D * 4);
+         b_bank_out  = cx->alloc(MB * D * 4);
+         b_msgs      = cx->alloc(4 * MB * D * 4);
++        b_mix_scores = cx->alloc(4 * 8 * 2 * sizeof(float));
+         b_in3       = cx->alloc(3 * MB * D * 4);
+         b_cat       = cx->alloc(3 * MB * 2 * D * 4);
+         b_ctrl_gate = cx->alloc(3 * MB * c.gate_rank * 4);
+@@ -1127,6 +1132,23 @@ struct InkMetalRunner {
+             ds.push_back(std::move(d));
+         };
+ 
++        auto push_depth_mix = [&](mtl::Dispatch& original, int nb, int nq) {
++            if (M != 1) { ds.push_back(std::move(original)); return; }
++            const int norm = original.p == &p_attn_res_mix_norm;
++            const auto& a = original.args;
++            const mtl::Arg boff = norm ? mtl::Arg::V(0) : a[8];
++            mtl::Dispatch s;
++            s.p = &p_mix_pair_scores; s.grid[0] = nb+1; s.grid[1] = nq; s.tg[0] = 256;
++            // Serialize scratch reuse even when the unfused mixes could overlap.
++            s.args = {a[0], a[1], a[2], mtl::Arg::B(b_mix_scores), mtl::Arg::V(nb), mtl::Arg::V(block_stride), boff};
++            ds.push_back(std::move(s));
++            mtl::Dispatch d;
++            d.p = &p_mix_pair_apply; d.grid[0] = nq; d.tg[0] = 256;
++            d.args = {a[0], a[1], mtl::Arg::B(b_mix_scores), a[norm ? 6 : 3], mtl::Arg::V(nb),
++                      mtl::Arg::V(block_stride), boff, a[norm ? 3 : 0], a[norm ? 4 : 0], a[norm ? 5 : 0], mtl::Arg::V(norm)};
++            ds.push_back(std::move(d));
++        };
++
+         auto run_visit = [&](int ip, int visit, int pass_idx, bool has_msgs) {
+             // Capture DSpark tap if visit in {5, 23, 41}
+             if (step.capture_taps && use_dspark) {
+@@ -1160,7 +1182,7 @@ struct InkMetalRunner {
+                               mod->tw("model.llm.attn_res.attn_queries." + std::to_string(ip - 1)),
+                               nw0, nw1, nw2, mtl::Arg::B(b_in3),
+                               mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride), mtl::Arg::V(nq)};
+-                    ds.push_back(std::move(d));
++                    push_depth_mix(d, n_blocks, nq);
+                 }
+             } else {
+                 const int nq = is_swa ? 1 : 3;
+@@ -1175,7 +1197,7 @@ struct InkMetalRunner {
+                               mtl::Arg::B(b_in3),
+                               mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride),
+                               mtl::Arg::V(nq), mtl::Arg::V(boff)};
+-                    ds.push_back(std::move(d));
++                    push_depth_mix(d, n_blocks, nq);
+                 }
+                 // Run all 3 (attn, k, v) controllers CONCURRENTLY in 3 barriers instead of 9 (saves 144+ barriers/tok)!
+                 const char* cnames[3] = {"attn", "k", "v"};
+@@ -1623,7 +1645,7 @@ struct InkMetalRunner {
+                           mod->tw("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                           mnw, mnw, mnw, mtl::Arg::B(b_mlp_in),
+                           mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride), mtl::Arg::V(nq)};
+-                ds.push_back(std::move(d));
++                push_depth_mix(d, n_blocks, nq);
+             } else {
+                 {
+                     mtl::Dispatch d;
+@@ -1634,7 +1656,7 @@ struct InkMetalRunner {
+                               mtl::Arg::B(b_mlp_in),
+                               mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride),
+                               mtl::Arg::V(nq), mtl::Arg::V(boff)};
+-                    ds.push_back(std::move(d));
++                    push_depth_mix(d, n_blocks, nq);
+                 }
+                 {
+                     mtl::Dispatch d;
+@@ -1994,7 +2016,7 @@ struct InkMetalRunner {
+                                mtl::Arg::B(b_msgs),
+                                mtl::Arg::V(bank_n), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride),
+                                mtl::Arg::V(nq), mtl::Arg::V(boff)};
+-                    ds.push_back(std::move(dm));
++                    push_depth_mix(dm, bank_n, nq);
+                 }
+                 run_visit(ip, visit++, p_idx, p_idx > 0);
+             }
+@@ -2014,7 +2036,7 @@ struct InkMetalRunner {
+             d.args = {mtl::Arg::B(b_blocks), mtl::Arg::B(b_cur),
+                       mod->tw("model.llm.attn_res.output_query"), fnw, fnw, fnw, mtl::Arg::B(b_h_norm),
+                       mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride), mtl::Arg::V(nq)};
+-            ds.push_back(std::move(d));
++            push_depth_mix(d, n_blocks, nq);
+         }
+ 
+         // 6. Optional DSpark tap[3] (visit 48 = h_norm) -> populate DSpark context KV & f_rnn on GPU!

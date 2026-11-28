@@ -1,0 +1,69 @@
+From 92aaa464d79007dfc0cde17e03f1e46d6d7f7b82 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 19:43:44 -0500
+Subject: [PATCH 11/39] metal: keep relative-query coordinates in registers in
+ split-K attn
+
+The three coordinates stay in lane registers across the key loop instead
+of threadgroup memory, removing a barrier and shared reads. Arithmetic
+unchanged.
+Measured (M3 Max, vs. the previous patch): decode (10k context) +0.67%
+(SE 0.04).
+
+Candidate: astra-029-register-rel-query
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 15 +++++++--------
+ 1 file changed, 7 insertions(+), 8 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index bfa5c9b1a..4be1e9524 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -979,17 +979,16 @@ kernel void ink_relpos_gqa_splitk(
+     threadgroup float sh_m[3][4];
+     threadgroup float sh_l[3][4];
+     threadgroup float sh_o[3][4 * INK_HD];
+-    threadgroup float sh_r[3][16];
+ 
+     const int m = int(tgp.x), kh = int(tgp.y), sp = int(tgp.z);
+     const int h0 = kh * 3;
+     const int slot = slot_ids[m];
+     const int qpos = pos_buf[m];
+ 
+-    if (sg < 3 && lane < 16) {
+-        sh_r[sg][lane] = r_buf[((size_t)m * INK_NH + h0 + int(sg)) * INK_DREL + lane];
+-    }
+-    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device const float* rel = r_buf + ((size_t)m * INK_NH + h0) * INK_DREL;
++    const float r0 = lane < 16 ? rel[lane] : 0.0f;
++    const float r1 = lane < 16 ? rel[INK_DREL + lane] : 0.0f;
++    const float r2 = lane < 16 ? rel[2*INK_DREL + lane] : 0.0f;
+ 
+     const float4 q0 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 0) * INK_HD))[lane] * A.scale;
+     const float4 q1 = ((device const float4*)(q_buf + ((size_t)m * INK_NH + h0 + 1) * INK_HD))[lane] * A.scale;
+@@ -1016,21 +1015,21 @@ kernel void ink_relpos_gqa_splitk(
+         const float rp = (lane < 16) ? float(rel_proj_t[(size_t)dist * 16 + lane]) : 0.0f;
+ 
+         {
+-            const float sc = simd_sum(dot(q0, kv)) + simd_sum((lane < 16) ? (sh_r[0][lane] * rp) : 0.0f);
++            const float sc = simd_sum(dot(q0, kv)) + simd_sum((lane < 16) ? (r0 * rp) : 0.0f);
+             const float mn = max(m0, sc);
+             const float corr = exp(m0 - mn);
+             const float p = exp(sc - mn);
+             l0 = l0 * corr + p; m0 = mn; o0 = o0 * corr + p * vv;
+         }
+         {
+-            const float sc = simd_sum(dot(q1, kv)) + simd_sum((lane < 16) ? (sh_r[1][lane] * rp) : 0.0f);
++            const float sc = simd_sum(dot(q1, kv)) + simd_sum((lane < 16) ? (r1 * rp) : 0.0f);
+             const float mn = max(m1, sc);
+             const float corr = exp(m1 - mn);
+             const float p = exp(sc - mn);
+             l1 = l1 * corr + p; m1 = mn; o1 = o1 * corr + p * vv;
+         }
+         {
+-            const float sc = simd_sum(dot(q2, kv)) + simd_sum((lane < 16) ? (sh_r[2][lane] * rp) : 0.0f);
++            const float sc = simd_sum(dot(q2, kv)) + simd_sum((lane < 16) ? (r2 * rp) : 0.0f);
+             const float mn = max(m2, sc);
+             const float corr = exp(m2 - mn);
+             const float p = exp(sc - mn);

@@ -1,0 +1,61 @@
+From 942e4afb6a57e677cea49485a84a720fe7adbc0d Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 13:07:55 -0500
+Subject: [PATCH 30/39] metal: decode MPP SF4 nibbles with two-lane FP16 bit
+ placement
+
+Replaces 32 indexed table lookups per thread with 32-bit bit placement
+into half2. The power-of-two exponent shift keeps results identical.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.71% (SE
+0.18).
+
+Candidate: neon-023-mpp-sf4-2lane-half-decode
+Written-by: Gemini 4 Neon (Google)
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 29 ++++++++++++-------
+ 1 file changed, 19 insertions(+), 10 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 0df1cb7bc..9b3de70ad 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -612,20 +612,29 @@ kernel void ink_mpp_moe_gather(
+ }
+ 
+ // Fast 32-weight vectorized decoders (FP32 scale multiply before half4 cast -> avoids FP16 scale underflow on MX8/SF4!)
++static inline half2 mpp_e2m1_pair(uint x) {
++    return as_type<half2>(((x & 0x00070007u) << 9) | ((x & 0x00080008u) << 12));
++}
++
++static inline void mpp_dec_sf4_8(uint w, float sc14, threadgroup half4* dst) {
++    const half2 h04 = mpp_e2m1_pair(w);
++    const half2 h15 = mpp_e2m1_pair(w >> 4);
++    const half2 h26 = mpp_e2m1_pair(w >> 8);
++    const half2 h37 = mpp_e2m1_pair(w >> 12);
++    dst[0] = half4(float4(h04.x, h15.x, h26.x, h37.x) * sc14);
++    dst[1] = half4(float4(h04.y, h15.y, h26.y, h37.y) * sc14);
++}
++
+ static inline void mpp_dec_sf4_32(device const uchar* p_base, device const uchar* s_base, float outer,
+                                   int row_pbytes, int row_sbytes, int gn, int k0, int half_idx, threadgroup half4* dst) {
+     const int blk = (k0 >> 4) + half_idx * 2;
+-    const float sc0 = mpp_e4m3_to_f32(s_base[(size_t)gn * row_sbytes + blk + 0]) * outer;
+-    const float sc1 = mpp_e4m3_to_f32(s_base[(size_t)gn * row_sbytes + blk + 1]) * outer;
++    const float sc0 = (mpp_e4m3_to_f32(s_base[(size_t)gn * row_sbytes + blk + 0]) * outer) * 16384.0f;
++    const float sc1 = (mpp_e4m3_to_f32(s_base[(size_t)gn * row_sbytes + blk + 1]) * outer) * 16384.0f;
+     const uint4 pk = *((device const uint4*)(p_base + (size_t)gn * row_pbytes + (size_t)blk * 8));
+-    dst[0] = half4(float4(kMppE2M1[pk.x & 15u], kMppE2M1[(pk.x >> 4) & 15u], kMppE2M1[(pk.x >> 8) & 15u], kMppE2M1[(pk.x >> 12) & 15u]) * sc0);
+-    dst[1] = half4(float4(kMppE2M1[(pk.x >> 16) & 15u], kMppE2M1[(pk.x >> 20) & 15u], kMppE2M1[(pk.x >> 24) & 15u], kMppE2M1[pk.x >> 28]) * sc0);
+-    dst[2] = half4(float4(kMppE2M1[pk.y & 15u], kMppE2M1[(pk.y >> 4) & 15u], kMppE2M1[(pk.y >> 8) & 15u], kMppE2M1[(pk.y >> 12) & 15u]) * sc0);
+-    dst[3] = half4(float4(kMppE2M1[(pk.y >> 16) & 15u], kMppE2M1[(pk.y >> 20) & 15u], kMppE2M1[(pk.y >> 24) & 15u], kMppE2M1[pk.y >> 28]) * sc0);
+-    dst[4] = half4(float4(kMppE2M1[pk.z & 15u], kMppE2M1[(pk.z >> 4) & 15u], kMppE2M1[(pk.z >> 8) & 15u], kMppE2M1[(pk.z >> 12) & 15u]) * sc1);
+-    dst[5] = half4(float4(kMppE2M1[(pk.z >> 16) & 15u], kMppE2M1[(pk.z >> 20) & 15u], kMppE2M1[(pk.z >> 24) & 15u], kMppE2M1[pk.z >> 28]) * sc1);
+-    dst[6] = half4(float4(kMppE2M1[pk.w & 15u], kMppE2M1[(pk.w >> 4) & 15u], kMppE2M1[(pk.w >> 8) & 15u], kMppE2M1[(pk.w >> 12) & 15u]) * sc1);
+-    dst[7] = half4(float4(kMppE2M1[(pk.w >> 16) & 15u], kMppE2M1[(pk.w >> 20) & 15u], kMppE2M1[(pk.w >> 24) & 15u], kMppE2M1[pk.w >> 28]) * sc1);
++    mpp_dec_sf4_8(pk.x, sc0, dst + 0);
++    mpp_dec_sf4_8(pk.y, sc0, dst + 2);
++    mpp_dec_sf4_8(pk.z, sc1, dst + 4);
++    mpp_dec_sf4_8(pk.w, sc1, dst + 6);
+ }
+ 
+ static inline void mpp_dec_mx8_32(device const uchar* w_base, device const uchar* s_base,

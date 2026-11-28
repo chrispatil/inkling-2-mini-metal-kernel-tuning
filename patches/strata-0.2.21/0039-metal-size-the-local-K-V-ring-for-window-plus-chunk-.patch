@@ -1,0 +1,316 @@
+From 63afe321bf309cf652168ffe8b666ed5088af3a1 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:09:06 -0500
+Subject: [PATCH 39/39] metal: size the local K/V ring for window plus chunk
+ (fix overwrite)
+
+Fix a stock bug (#7024): the 1,024-row local K/V ring let later rows of
+a multi-row step overwrite keys earlier rows still read. Ring is now
+page-rounded (1,536 rows at chunk 512) with a per-slot batch split;
+sizing follows upstream PR #7098 by Grasseed. Modulo hoisted from loops.
+Cost: +80 MiB K/V per slot; speed within noise.
+
+Candidate: neon-057-ring-2048-fix
+Candidate: neon-059b-ring-pages-fastmod
+Written-by: Gemini 4 Neon (Google)
+---
+ .../src/inkling2/metal/ink_metal_backend.mm   | 32 ++++++++++++++++---
+ engine/src/inkling2/metal/ink_metal_common.h  |  2 +-
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 17 ++++++----
+ engine/src/inkling2/metal/ink_metal_ops.metal | 27 ++++++++++------
+ engine/src/inkling2/metal/ink_metal_runner.h  | 30 ++++++++++++++---
+ 5 files changed, 83 insertions(+), 25 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_backend.mm b/engine/src/inkling2/metal/ink_metal_backend.mm
+index 8ed3cdf98..28f4950ed 100644
+--- a/engine/src/inkling2/metal/ink_metal_backend.mm
++++ b/engine/src/inkling2/metal/ink_metal_backend.mm
+@@ -276,12 +276,36 @@ bool restore_prompt_checkpoint(int slot, int seq_len) override {
+ 
+     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
+         if (batch.n_tokens <= 0) return true;
+-        // Auto-slice oversized multi-slot prefill batches (e.g. --bench --parallel 64 --prompt-len 64 -> M=4096)
+-        if (batch.n_tokens > runner_.max_batch) {
++        // Auto-slice oversized batches or batches whose per-slot span would wrap the SWA KV ring
++        // and overwrite live keys still needed by earlier queries in the same chunk.
++        int slice_cap = runner_.max_batch;
++        if (runner_.swa_span_cap > 0 && batch.n_tokens > runner_.swa_span_cap) {
++            std::unordered_map<int, std::pair<int, int>> slot_span;
++            for (int i = 0; i < batch.n_tokens; ++i) {
++                const int s = batch.slot_ids[i];
++                const int p = batch.pos[i];
++                auto it = slot_span.find(s);
++                if (it == slot_span.end()) {
++                    slot_span.emplace(s, std::make_pair(p, p));
++                } else {
++                    it->second.first = std::min(it->second.first, p);
++                    it->second.second = std::max(it->second.second, p);
++                }
++            }
++            for (const auto& kv : slot_span) {
++                const int lo = kv.second.first;
++                const int hi = kv.second.second;
++                if (hi >= runner_.swa_ring && (hi - lo + 1) > runner_.swa_span_cap) {
++                    slice_cap = std::min(slice_cap, runner_.swa_span_cap);
++                    break;
++                }
++            }
++        }
++        if (batch.n_tokens > slice_cap) {
+             const int V = mod_.man.c.vocab_unpadded;
+             int out_row = 0;
+-            for (int off = 0; off < batch.n_tokens; off += runner_.max_batch) {
+-                const int take = std::min(runner_.max_batch, batch.n_tokens - off);
++            for (int off = 0; off < batch.n_tokens; off += slice_cap) {
++                const int take = std::min(slice_cap, batch.n_tokens - off);
+                 StepBatch sub;
+                 sub.capture_taps = batch.capture_taps;
+                 sub.img_embeds = batch.img_embeds;
+diff --git a/engine/src/inkling2/metal/ink_metal_common.h b/engine/src/inkling2/metal/ink_metal_common.h
+index 98a7b151c..81d0a6025 100644
+--- a/engine/src/inkling2/metal/ink_metal_common.h
++++ b/engine/src/inkling2/metal/ink_metal_common.h
+@@ -212,7 +212,7 @@ struct InkAttnArgs {
+     int32_t is_swa;      // 1 = SWA-1024 ring, 0 = global
+     int32_t swa_win;     // 1024
+     int32_t rel_extent;  // 1024
+-    int32_t kv_stride;   // per-slot KV capacity in tokens (1024 for SWA, max_ctx for global)
++    int32_t kv_stride;   // per-slot KV capacity in tokens (SWA ring >= swa_win + max_batch, 64-aligned, capped at max_ctx; max_ctx for global)
+     int32_t kv_fp8;      // 0 = FP16, 1 = FP8_E4M3
+     float scale;         // 1 / sqrt(128)
+     int32_t pad;
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 58d81a214..6dfaa5bb2 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -1142,6 +1142,7 @@ kernel void ink_mpp_relpos_gqa_pf(
+     const int k_min = A.is_swa ? max(0, qpos0 - A.swa_win + 1) : 0;
+     const int k_max = qpos0 + q_valid;  // exclusive
+     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
++    int k0_ring = A.is_swa ? int(uint(k_min) % uint(A.kv_stride)) : k_min;
+ 
+     for (int k0 = k_min; k0 < k_max; k0 += 64) {
+         const bool full_k = (k0 + 63 < k_max);
+@@ -1151,8 +1152,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 const uint idx = uint(p * 128) + tid;
+                 const uint kr = idx >> 4;
+                 const uint kc = (idx & 15u) << 3;
+-                const int kpos = k0 + int(kr);
+-                const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                const int rk = k0_ring + int(kr);
++                const int kidx = (A.is_swa && rk >= A.kv_stride) ? (rk - A.kv_stride) : rk;
+                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
+                 *((threadgroup uint4*)(sKV + kr * 128u + kc)) = *((device const uint4*)(k_cache + off));
+             }
+@@ -1164,7 +1165,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 const int kpos = k0 + int(kr);
+                 uint4 kv = uint4(0u);
+                 if (kpos < k_max) {
+-                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                    const int rk = k0_ring + int(kr);
++                    const int kidx = (A.is_swa && rk >= A.kv_stride) ? (rk - A.kv_stride) : rk;
+                     const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
+                     kv = *((device const uint4*)(k_cache + off));
+                 }
+@@ -1302,8 +1304,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 const uint idx = uint(p * 128) + tid;
+                 const uint vr = idx >> 4;
+                 const uint vc = (idx & 15u) << 3;
+-                const int kpos = k0 + int(vr);
+-                const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                const int rv = k0_ring + int(vr);
++                const int kidx = (A.is_swa && rv >= A.kv_stride) ? (rv - A.kv_stride) : rv;
+                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + vc;
+                 *((threadgroup uint4*)(sKV + vr * 128u + vc)) = *((device const uint4*)(v_cache + off));
+             }
+@@ -1315,7 +1317,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 const int kpos = k0 + int(vr);
+                 uint4 vv = uint4(0u);
+                 if (kpos < k_max) {
+-                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                    const int rv = k0_ring + int(vr);
++                    const int kidx = (A.is_swa && rv >= A.kv_stride) ? (rv - A.kv_stride) : rv;
+                     const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + vc;
+                     vv = *((device const uint4*)(v_cache + off));
+                 }
+@@ -1325,6 +1328,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         opPV.run(tP, tKV, accO);
+         threadgroup_barrier(mem_flags::mem_threadgroup);
++        k0_ring += 64;
++        if (A.is_swa && k0_ring >= A.kv_stride) k0_ring -= A.kv_stride;
+     }
+ 
+     // 6. Final deferred-sink normalization + fused sigmoid(gate) -> attn_out[q0+r, h, 0..127]
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 4f973d2e1..547a7cd1a 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -1027,7 +1027,7 @@ kernel void ink_sconv_kv_store_m1(
+     const float ss = ops_tg_sum(v * v, sh, tid, 128);
+     const float fac = is_v ? rsqrt(ss / float(INK_HD) + INK_RMS_EPS)
+                            : min(1.0f, 22.627416997969522f / (sqrt(ss) + 1e-6f));
+-    const int kpos = is_swa ? (pos & 1023) : pos;
++    const int kpos = is_swa ? int(uint(pos) % uint(kv_stride)) : pos;
+     const size_t dst = ((size_t)slot * kv_stride + kpos) * C + c;
+     (is_v ? vcache : kcache)[dst] = half(v * fac);
+ }
+@@ -1050,7 +1050,7 @@ kernel void ink_kv_norm_store_f16(
+     const int m = int(tgp.x), kh = int(tgp.y);
+     const int slot = slot_ids[m];
+     const int pos = pos_buf[m];
+-    const int kpos = is_swa ? (pos & 1023) : pos;
++    const int kpos = is_swa ? int(uint(pos) % uint(kv_stride)) : pos;
+ 
+     device const float* kp = k_in + ((size_t)m * INK_NKV + kh) * INK_HD;
+     const float kv = kp[tid];
+@@ -1139,9 +1139,10 @@ kernel void ink_relpos_sink_gqa(
+     float4 o_acc = float4(0.0f);
+ 
+     const size_t slot_kv_base = (size_t)slot * A.kv_stride;
++    const int k0_init = k_start + int(sg);
++    int kidx = A.is_swa ? int(uint(k0_init) % uint(A.kv_stride)) : k0_init;
+ 
+-    for (int k = k_start + int(sg); k < k_end; k += 4) {
+-        const int kidx = A.is_swa ? (k & 1023) : k;
++    for (int k = k0_init; k < k_end; k += 4) {
+         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
+         const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
+         float sc = simd_sum(dot(qv, kv));
+@@ -1159,6 +1160,8 @@ kernel void ink_relpos_sink_gqa(
+         m_max = mn;
+         const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+         o_acc = o_acc * corr + p * vv;
++        kidx += 4;
++        if (A.is_swa && kidx >= A.kv_stride) kidx -= A.kv_stride;
+     }
+ 
+     // Merge 4 SGs via threadgroup memory (1 barrier total!)
+@@ -1236,8 +1239,9 @@ kernel void ink_relpos_gqa_splitk(
+     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
+ 
+     const size_t slot_kv_base = (size_t)slot * A.kv_stride;
+-    for (int k = p_start + int(sg); k < p_end; k += 4) {
+-        const int kidx = A.is_swa ? (k & 1023) : k;
++    const int k0_init = p_start + int(sg);
++    int kidx = A.is_swa ? int(uint(k0_init) % uint(A.kv_stride)) : k0_init;
++    for (int k = k0_init; k < p_end; k += 4) {
+         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
+         const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
+         const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+@@ -1265,6 +1269,8 @@ kernel void ink_relpos_gqa_splitk(
+             const float p = exp(sc - mn);
+             l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
+         }
++        kidx += 4;
++        if (A.is_swa && kidx >= A.kv_stride) kidx -= A.kv_stride;
+     }
+ 
+     if (lane == 0) {
+@@ -1687,7 +1693,7 @@ kernel void ink_kv_tree_commit_f16(
+     const int i = int(tgp.x), kh = int(tgp.y);
+     const int node = path_ids[i];
+     const int pos = anchor_pos + i;
+-    const int kpos = is_swa ? (pos & 1023) : pos;
++    const int kpos = is_swa ? int(uint(pos) % uint(kv_stride)) : pos;
+     const size_t src_off = ((size_t)node * INK_NKV + kh) * INK_HD + tid;
+     const size_t dst_off = (((size_t)slot * kv_stride + kpos) * INK_NKV + kh) * INK_HD + tid;
+     k_cache[dst_off] = tree_k[src_off];
+@@ -1756,8 +1762,9 @@ kernel void ink_relpos_tree_gqa_splitk(
+     float4 o0 = float4(0.0f), o1 = float4(0.0f), o2 = float4(0.0f);
+ 
+     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
+-    for (int k = p_start + int(sg); k < p_end; k += 4) {
+-        const int kidx = A.is_swa ? (k & 1023) : k;
++    const int k0_init = p_start + int(sg);
++    int kidx = A.is_swa ? int(uint(k0_init) % uint(A.kv_stride)) : k0_init;
++    for (int k = k0_init; k < p_end; k += 4) {
+         const size_t kv_off = ((slot_kv_base + kidx) * INK_NKV + kh) * INK_HD;
+         const float4 kv = float4(((device const half4*)(k_cache + kv_off))[lane]);
+         const float4 vv = float4(((device const half4*)(v_cache + kv_off))[lane]);
+@@ -1778,6 +1785,8 @@ kernel void ink_relpos_tree_gqa_splitk(
+             const float mn = max(m2, sc); const float corr = exp(m2 - mn); const float p = exp(sc - mn);
+             l2 = l2 * corr + p; m2 = mn; o2 = o2 * corr + p * vv;
+         }
++        kidx += 4;
++        if (A.is_swa && kidx >= A.kv_stride) kidx -= A.kv_stride;
+     }
+ 
+     // Split 0 also scores the <= 8 tree ancestor keys (exact path from root to node m!)
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 34699b2a5..b1926ebdd 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -164,14 +164,16 @@ struct InkMetalRunner {
+     int max_slots = 1;
+     int max_ctx = 8192;
+     int max_batch = 512;  // max tokens per forward_batch chunk
++    int swa_ring = 1024;  // SWA KV ring stride (>= swa_win + max_batch, 64-aligned, capped at max_ctx)
++    int swa_span_cap = 0; // max safe per-slot token span once pos >= swa_ring (0 = no cap)
+     bool use_dspark = true;
+ 
+     // KV Cache & ShortConv State Pools (allocated for max_slots)
+-    // 40 SWA visits -> ring [max_slots, 1024, 8, 128] FP16 per SWA visit
++    // 40 SWA visits -> ring [max_slots, swa_ring, 8, 128] FP16 per SWA visit
+     // 8 Global visits -> linear [max_slots, max_ctx, 8, 128] FP16 per Global visit
+     std::vector<mtl::Buffer> kv_k;        // [48]
+     std::vector<mtl::Buffer> kv_v;        // [48]
+-    std::vector<int> visit_kv_stride;     // [48]: 1024 for SWA, max_ctx for global
++    std::vector<int> visit_kv_stride;     // [48]: swa_ring for SWA, max_ctx for global
+ 
+     // ShortConv 3-lag history pools per visit: [48]
+     std::vector<mtl::Buffer> sc_hist_k;    // [max_slots, 3, 1024]
+@@ -416,13 +418,27 @@ struct InkMetalRunner {
+ 
+         // Allocate KV caches & ShortConv state pools (WorkingSet-aware auto-ctx sizing for 16/24/32 GB Mac M1/M2/M3/M4!)
+         const auto& c = mod->man.c;
++        // SWA KV ring: swa_win + max(max_batch, 64), rounded up to 64-token pages, capped at max_ctx
++        // (matches upstream PR #7098 / HIP #6878; STRATA_INK_SWA_RING=N overrides for A/B checks).
++        auto compute_swa_ring = [&](int ctx, int batch) {
++            const int win = c.swa_win;
++            int ring = win + std::max(batch, 64);
++            if (const char* ev = std::getenv("STRATA_INK_SWA_RING")) {
++                const int v = std::atoi(ev);
++                if (v >= win) ring = v;
++            }
++            ring = ((ring + 63) / 64) * 64;
++            if (ring > ctx) ring = ctx;
++            return std::max(ring, std::min(win, ctx));
++        };
++        swa_ring = compute_swa_ring(max_ctx, max_batch);
+         {
+             const uint64_t ws_lim = cx->recommended_working_set();
+             const uint64_t cur_alloc = cx->allocated();
+             if (ws_lim > (4ull << 30)) {
+                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
+                 // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
+-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)c.swa_win * c.n_kv * c.head_dim * 4ul;
++                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
+                 const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
+                 const size_t ws_b = 512ull << 20;
+                 const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
+@@ -459,10 +475,14 @@ struct InkMetalRunner {
+         tree_k.resize(c.n_visits);
+         tree_v.resize(c.n_visits);
+ 
++        swa_ring = compute_swa_ring(max_ctx, max_batch);
++        swa_span_cap = (swa_ring > c.swa_win && swa_ring < max_ctx) ? (swa_ring - c.swa_win) : 0;
++        fprintf(stderr, "[ink_metal] SWA KV ring=%d (win=%d, chunk=%d, span_cap=%d)\n",
++                swa_ring, c.swa_win, max_batch, swa_span_cap);
+         size_t kv_bytes_tot = 0, sc_bytes_tot = 0;
+         for (int v = 0; v < c.n_visits; ++v) {
+             const int ip = c.phys_for_visit(v);
+-            const int stride = c.is_swa[ip] ? c.swa_win : max_ctx;
++            const int stride = c.is_swa[ip] ? swa_ring : max_ctx;
+             visit_kv_stride[v] = stride;
+             const size_t kvb = (size_t)max_slots * stride * c.n_kv * c.head_dim * sizeof(uint16_t);
+             kv_k[v] = cx->alloc(kvb);
+@@ -558,7 +578,7 @@ struct InkMetalRunner {
+         if (use_dspark) {
+             const size_t dtkv = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
+             for (int l = 0; l < 3; ++l) {
+-                dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win) : max_ctx;
++                dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win + max_batch) : max_ctx;
+                 const size_t dkv = (size_t)max_slots * (size_t)dsp_kv_stride[l] * c.n_kv * c.head_dim * sizeof(uint16_t);
+                 dsp_ctx_k[l] = cx->alloc(dkv);
+                 dsp_ctx_v[l] = cx->alloc(dkv);

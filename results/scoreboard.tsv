@@ -1,0 +1,123 @@
+candidate	author_model	status	decode_short_gain	decode_10k_gain	prefill_10k_gain	reason
+astra-001-bf16-trunk-tg64	GPT-6.2 Astra (OpenAI)	reverted	+0.71 ± 0.25%	+0.97 ± 0.66%	+0.10 ± 0.09%	below old 0.75% keep floor; later superseded by astra-012
+astra-002-direct-moe-grids-rv	GPT-6.2 Astra (OpenAI)	reverted	-0.22 ± 0.17%	-0.28 ± 0.45%	-0.04 ± 0.02%	no case cleared > 3 SE and keep floor
+astra-003-simd-router-selection	GPT-6.2 Astra (OpenAI)	kept	+1.83 ± 0.23%	+1.56 ± 0.45%	-0.20 ± 0.20%	qualified on short decode (> 3 SE and > floor)
+astra-004-sf4-byte-pair-lut	GPT-6.2 Astra (OpenAI)	reverted	-0.93 ± 0.15%	-1.00 ± 0.15%	-0.13 ± 0.07%	regressed (> 1% and > 3 SE)
+astra-005r2-fuse-sconv-kv-store	GPT-6.2 Astra (OpenAI)	kept	+0.97 ± 0.07%	+0.82 ± 0.11%	+0.62 ± 0.48%	qualified on short & 10k decode (quiet re-run after earlier floor/noise reverts)
+astra-006-group-bf16-projections	GPT-6.2 Astra (OpenAI)	reverted	-0.56 ± 0.33%	-0.65 ± 0.12%	-0.73 ± 0.36%	slower or flat; no case cleared keep rule
+astra-007-sf4-register-decode	GPT-6.2 Astra (OpenAI)	reverted	-6.20 ± 0.20%	-6.18 ± 0.08%	-0.12 ± 0.24%	regressed (> 1% and > 3 SE)
+astra-008-split-single-row-attn	GPT-6.2 Astra (OpenAI)	kept	+3.98 ± 0.24%	-0.06 ± 0.05%	-0.08 ± 0.09%	qualified on short decode (> 3 SE and > floor)
+astra-009-parallel-depth-mix	GPT-6.2 Astra (OpenAI)	reverted	-0.46 ± 0.26%	-0.14 ± 0.25%	-0.14 ± 0.03%	slower or flat; no case cleared keep rule
+astra-010-sf4-single-row-plan	GPT-6.2 Astra (OpenAI)	reverted	-0.14 ± 0.10%	+0.12 ± 0.25%	+0.10 ± 0.21%	no case cleared > 3 SE and keep floor
+astra-011r-sixteen-attn-splits	GPT-6.2 Astra (OpenAI)	kept	-1.50 ± 0.53%	+3.87 ± 0.59%	-0.40 ± 0.61%	qualified on 10k decode (quiet 10-pair re-measure: +0.09 ± 0.28% short, +4.70 ± 0.09% 10k)
+astra-012-bf16-one-row-per-simd	GPT-6.2 Astra (OpenAI)	kept	+0.93 ± 0.11%	+0.85 ± 0.11%	+0.02 ± 0.03%	qualified on short decode (> 3 SE and > floor)
+astra-013r-coop-f32-small-gemv	GPT-6.2 Astra (OpenAI)	kept	+2.51 ± 0.08%	+2.88 ± 0.20%	+0.04 ± 0.03%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+astra-014-sf4-wide-gate-up	GPT-6.2 Astra (OpenAI)	reverted	-0.45 ± 0.43%	-0.53 ± 0.29%	-0.04 ± 0.25%	slower or flat; no case cleared keep rule
+astra-015-attn-one-exp	GPT-6.2 Astra (OpenAI)	reverted	-0.16 ± 0.27%	+0.16 ± 0.32%	-0.02 ± 0.02%	no case cleared > 3 SE and keep floor
+astra-016-lossless-bf16-linear-views	GPT-6.2 Astra (OpenAI)	reverted	-1.05 ± 0.64%	-1.62 ± 0.26%	+0.53 ± 0.54%	regressed (> 1% and > 3 SE)
+astra-017-batch-cross-pass-messages	GPT-6.2 Astra (OpenAI)	reverted	+0.94 ± 0.74%	+0.65 ± 1.22%	-0.35 ± 0.15%	no case cleared > 3 SE and keep floor
+astra-018-fused-sf4-down-post	GPT-6.2 Astra (OpenAI)	kept	+1.09 ± 0.98%	+1.02 ± 0.24%	-0.38 ± 0.70%	qualified on 10k decode (> 3 SE and > 0.3%)
+astra-019-global-attn-64-splits	GPT-6.2 Astra (OpenAI)	reverted	-0.47 ± 0.33%	-0.89 ± 0.31%	-0.89 ± 0.84%	slower or flat; no case cleared keep rule
+astra-020-coop-lossless-bf16-views	GPT-6.2 Astra (OpenAI)	kept	+1.13 ± 0.06%	+1.20 ± 0.12%	-0.44 ± 0.41%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+astra-021-sf4-gate-shuffle-lut	GPT-6.2 Astra (OpenAI)	reverted	-10.07 ± 0.13%	-9.78 ± 0.04%	-0.42 ± 0.37%	regressed (> 1% and > 3 SE)
+astra-022-bf16-full-vocab-tiles	GPT-6.2 Astra (OpenAI)	reverted	+0.09 ± 0.07%	-0.12 ± 0.06%	-0.47 ± 0.49%	slower or flat; no case cleared keep rule
+astra-023-attnres-pair-groups	GPT-6.2 Astra (OpenAI)	kept	+4.59 ± 0.24%	+3.78 ± 0.04%	+0.02 ± 0.07%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+astra-024r-coop-small-bf16-trunk	GPT-6.2 Astra (OpenAI)	reverted	+0.28 ± 0.16%	+0.10 ± 0.18%	-0.24 ± 0.25%	no case cleared > 3 SE and keep floor
+astra-025-stage-sf4-gate-input	GPT-6.2 Astra (OpenAI)	reverted	-0.75 ± 0.15%	-1.00 ± 0.25%	-0.53 ± 0.59%	slower or flat; no case cleared keep rule
+astra-026-simd-attn-part-merge	GPT-6.2 Astra (OpenAI)	kept	+0.32 ± 0.14%	+0.39 ± 0.12%	-0.24 ± 0.30%	qualified on 10k decode (> 3 SE and > 0.3%)
+astra-027-split-controller-cat	GPT-6.2 Astra (OpenAI)	reverted	-0.00 ± 0.14%	+0.13 ± 0.09%	-0.32 ± 0.32%	slower or flat; no case cleared keep rule
+astra-028-mx8-exact-byte-table	GPT-6.2 Astra (OpenAI)	reverted	+0.10 ± 0.20%	-0.37 ± 0.40%	+0.00 ± 0.09%	slower or flat; no case cleared keep rule
+astra-029-register-rel-query	GPT-6.2 Astra (OpenAI)	kept	+0.06 ± 0.16%	+0.67 ± 0.04%	-0.12 ± 0.03%	qualified on 10k decode (> 3 SE and > 0.3%)
+astra-030-sf4-parallel-gate-up	GPT-6.2 Astra (OpenAI)	reverted	-0.13 ± 0.15%	-0.37 ± 0.19%	+0.01 ± 0.01%	slower or flat; no case cleared keep rule
+astra-031-striped-bf16-large-rows	GPT-6.2 Astra (OpenAI)	reverted	-0.69 ± 0.21%	-0.38 ± 0.20%	+0.09 ± 0.08%	slower or flat; no case cleared keep rule
+astra-032-sf4-down-sixteen-channels	GPT-6.2 Astra (OpenAI)	reverted	-0.36 ± 1.29%	-1.69 ± 0.09%	-0.07 ± 0.09%	regressed (> 1% and > 3 SE)
+astra-033-simd-multirow-router	GPT-6.2 Astra (OpenAI)	reverted	+0.15 ± 0.12%	-0.02 ± 0.11%	+0.07 ± 0.05%	no case cleared > 3 SE and keep floor
+astra-034-parallel-plan-count	GPT-6.2 Astra (OpenAI)	kept	+0.15 ± 0.17%	+0.23 ± 0.17%	+1.68 ± 0.25%	qualified on 10k prefill (> 3 SE and > 0.3%)
+astra-035-mx8-down-post	GPT-6.2 Astra (OpenAI)	reverted	-0.02 ± 0.09%	-0.03 ± 0.06%	-0.07 ± 0.02%	no case cleared > 3 SE and keep floor
+astra-036-tile-prefill-shortconv	GPT-6.2 Astra (OpenAI)	reverted	-0.05 ± 0.12%	-0.05 ± 0.07%	+0.20 ± 0.11%	no case cleared > 3 SE and keep floor
+astra-037-mpp-stable-simd-scatter	GPT-6.2 Astra (OpenAI)	reverted	+0.05 ± 0.46%	-1.01 ± 0.72%	+0.86 ± 0.36%	no case cleared > 3 SE and keep floor
+astra-038-mpp-attn-sibling-heads	GPT-6.2 Astra (OpenAI)	reverted	+0.10 ± 0.20%	+0.02 ± 0.02%	-0.04 ± 0.10%	no case cleared > 3 SE and keep floor
+astra-039-mpp-expert-tile-order	GPT-6.2 Astra (OpenAI)	reverted	-0.01 ± 0.06%	-0.37 ± 0.30%	-1.04 ± 0.09%	regressed (> 1% and > 3 SE)
+fable-001-reuse-m1-dispatch-list	Claude Fable 5.2 (Anthropic)	kept	+1.07 ± 0.13%	+0.41 ± 0.36%	-0.47 ± 0.29%	qualified on short decode (> 3 SE and > 0.3%)
+fable-002-mix-saved-scores-early	Claude Fable 5.2 (Anthropic)	kept	+2.72 ± 0.05%	+2.37 ± 0.11%	+0.12 ± 0.14%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-003-wo-sconv-res-one-dispatch	Claude Fable 5.2 (Anthropic)	kept	+0.56 ± 0.08%	+0.78 ± 0.10%	-0.10 ± 0.07%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-004-ctrl-cat-down-one-dispatch	Claude Fable 5.2 (Anthropic)	kept	+0.76 ± 0.05%	+1.61 ± 0.21%	+0.10 ± 0.06%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-005-wide-rms-norm	Claude Fable 5.2 (Anthropic)	kept	+0.82 ± 0.07%	+1.08 ± 0.17%	+0.24 ± 0.05%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+neon-001-moe-double-buffer-pipeline	Gemini 4 Neon (Google)	reverted	+0.08 ± 0.12%	+0.20 ± 0.23%	-1.32 ± 0.36%	regressed (> 1% and > 3 SE)
+neon-002-moe-fused-composite-tiles	Gemini 4 Neon (Google)	reverted	-0.13 ± 0.08%	-0.11 ± 0.26%	+0.79 ± 0.34%	no case cleared > 3 SE and keep floor
+neon-003-mpp-gemm-ctrl-dn-tile	Gemini 4 Neon (Google)	kept	-0.09 ± 0.09%	+0.12 ± 0.19%	+0.53 ± 0.06%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-004-mpp-attn-far-relpos-fastpath	Gemini 4 Neon (Google)	kept	+0.13 ± 0.04%	-0.06 ± 0.18%	+0.77 ± 0.03%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-005-splitk-4key-block-softmax	Gemini 4 Neon (Google)	held	-0.33 ± 0.11%	-0.15 ± 0.14%	+0.12 ± 0.12%	changed prefill bytes (held because per-visit gate covers decode only) and ran slower
+neon-006-moe-8row-bucket	Gemini 4 Neon (Google)	kept	+0.01 ± 0.13%	-0.64 ± 0.19%	+2.96 ± 0.18%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-007-mpp-gemm-kv-64x128	Gemini 4 Neon (Google)	reverted	-0.28 ± 0.33%	+0.33 ± 0.13%	-0.52 ± 0.09%	no case cleared > 3 SE and keep floor
+neon-008-mpp-attn-slm-relpos-local	Gemini 4 Neon (Google)	reverted	+0.13 ± 0.18%	+0.23 ± 0.17%	-0.03 ± 0.53%	no case cleared > 3 SE and keep floor
+neon-009-moe-bankfree-coalesced-sf4	Gemini 4 Neon (Google)	reverted	-0.19 ± 0.11%	-0.14 ± 0.24%	-3.87 ± 0.06%	regressed (> 1% and > 3 SE)
+neon-010-splitk-global-32splits	Gemini 4 Neon (Google)	reverted	-0.26 ± 0.09%	-0.90 ± 0.19%	+0.03 ± 0.02%	slower or flat; no case cleared keep rule
+fable-006-wide-mix-apply	Claude Fable 5.2 (Anthropic)	kept	+2.34 ± 0.48%	+1.98 ± 0.13%	-0.05 ± 0.15%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-007-rms-wide-simd-partials	Claude Fable 5.2 (Anthropic)	reverted	+0.18 ± 0.10%	+0.66 ± 0.24%	+0.08 ± 0.13%	no case cleared > 3 SE and keep floor
+fable-008-gate-proj-with-splitk-rv-10k	Claude Fable 5.2 (Anthropic)	reverted	+0.14 ± 0.10%	+0.06 ± 0.30%	-0.02 ± 0.03%	no case cleared > 3 SE and keep floor
+fable-009-gate-proj-halves	Claude Fable 5.2 (Anthropic)	failed gate	—	—	—	patch failed to apply (stacked on reverted fable-008)
+neon-011-moe-mult8-buckets	Gemini 4 Neon (Google)	reverted	+0.13 ± 0.11%	+0.38 ± 0.39%	-0.83 ± 0.72%	no case cleared > 3 SE and keep floor
+neon-012-mpp-plan-parallel-scatter	Gemini 4 Neon (Google)	kept	-0.07 ± 0.10%	-0.25 ± 0.20%	+1.81 ± 0.46%	qualified on 10k prefill (quiet 10-pair re-check: +1.71 ± 0.64%, pooled +1.78 ± 0.37%)
+neon-013-mpp-gemm-128x64-large	Gemini 4 Neon (Google)	reverted	+0.27 ± 0.34%	+0.20 ± 0.22%	-0.13 ± 0.04%	no case cleared > 3 SE and keep floor
+neon-014-mpp-attn-global-bq64	Gemini 4 Neon (Google)	kept	-0.06 ± 0.08%	+0.15 ± 0.31%	+0.43 ± 0.07%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-015-splitk-m1-far-1exp	Gemini 4 Neon (Google)	reverted	-0.06 ± 0.21%	-0.06 ± 0.16%	-0.16 ± 0.13%	no case cleared > 3 SE and keep floor
+fable-010-wide-kernels-simd-partials	Claude Fable 5.2 (Anthropic)	kept	+0.97 ± 0.08%	+0.57 ± 0.17%	+0.01 ± 0.18%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-011-ctrl-down-rms-from-apply	Claude Fable 5.2 (Anthropic)	kept	+0.21 ± 0.16%	+0.36 ± 0.08%	+0.14 ± 0.21%	qualified on 10k decode (> 3 SE and > 0.3%)
+fable-012-topk-in-gate-up	Claude Fable 5.2 (Anthropic)	kept	+0.89 ± 0.24%	+1.39 ± 0.39%	-0.13 ± 0.11%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+fable-013-splitk-kv-clip-one-dispatch	Claude Fable 5.2 (Anthropic)	reverted	-0.13 ± 0.08%	-1.98 ± 0.26%	+0.07 ± 0.10%	regressed (> 1% and > 3 SE)
+fable-014-router-norm-with-rms	Claude Fable 5.2 (Anthropic)	reverted	-0.01 ± 0.06%	-0.07 ± 0.31%	-0.42 ± 0.49%	slower or flat; no case cleared keep rule
+neon-016-attnres-fused-state-pass	Gemini 4 Neon (Google)	kept	+0.07 ± 0.09%	-0.30 ± 0.60%	+0.71 ± 0.15%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-017-moe-24row-bucket	Gemini 4 Neon (Google)	reverted	-0.43 ± 0.64%	+0.23 ± 0.29%	-0.41 ± 0.07%	no case cleared > 3 SE and keep floor
+neon-018-mpp-mx8-e4m3-lut	Gemini 4 Neon (Google)	kept	+0.11 ± 0.13%	-0.72 ± 0.73%	+0.50 ± 0.05%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-019-router-f32-mm-bk32	Gemini 4 Neon (Google)	reverted	-0.21 ± 0.19%	+0.11 ± 0.15%	-0.20 ± 0.29%	no case cleared > 3 SE and keep floor
+neon-020-splitk-m1-8sg-256t	Gemini 4 Neon (Google)	reverted	-0.72 ± 0.09%	-1.83 ± 0.12%	-0.14 ± 0.14%	regressed (> 1% and > 3 SE)
+astra-040-simd-local-sf4-table-rv	GPT-6.2 Astra (OpenAI)	reverted	+0.20 ± 0.27%	-0.50 ± 0.36%	+0.02 ± 0.07%	no case cleared > 3 SE and keep floor
+fable-015-preencode-next-step	Claude Fable 5.2 (Anthropic)	failed gate	—	—	—	compile error (Objective-C id keyword clash); superseded by fable-017
+fable-016rr-sf4-gate-up-reads-ahead	Claude Fable 5.2 (Anthropic)	reverted	+0.17 ± 0.21%	+0.66 ± 0.73%	+0.01 ± 0.02%	noisy benchmark; settled flat (+0.03 ± 0.22% over 15 pairs at 10k)
+fable-017-commit-head-while-encoding	Claude Fable 5.2 (Anthropic)	kept	+2.53 ± 0.18%	+3.25 ± 0.18%	+0.10 ± 0.03%	qualified on short decode & 10k decode (> 3 SE and > 0.3%)
+neon-021-mpp-attn-local-gqa3	Gemini 4 Neon (Google)	reverted	-0.01 ± 0.10%	-0.37 ± 0.44%	-1.81 ± 0.11%	regressed (> 1% and > 3 SE)
+neon-022-mpp-gemm-kv-32x64	Gemini 4 Neon (Google)	reverted	-0.15 ± 0.09%	+0.15 ± 0.50%	-0.38 ± 0.26%	slower or flat; no case cleared keep rule
+neon-023-mpp-sf4-2lane-half-decode	Gemini 4 Neon (Google)	kept	+0.22 ± 0.19%	+1.21 ± 0.82%	+0.71 ± 0.18%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-024-moe-4row-bucket	Gemini 4 Neon (Google)	failed gate	—	—	—	failed Metal syntax check (matmul2d requires M divisible by 8)
+neon-025-mpp-attn-pf64-kv-prefetch	Gemini 4 Neon (Google)	reverted	+0.32 ± 0.28%	+0.54 ± 0.38%	+0.04 ± 0.28%	no case cleared > 3 SE and keep floor
+neon-026-mpp-mm-64x128-sg8	Gemini 4 Neon (Google)	reverted	+0.19 ± 0.46%	-2.39 ± 1.46%	-1.18 ± 0.56%	slower or flat; no case cleared keep rule
+neon-027-moe-gu64-8kb-slm	Gemini 4 Neon (Google)	reverted	-0.17 ± 0.18%	+0.12 ± 0.62%	-0.10 ± 0.18%	no case cleared > 3 SE and keep floor
+neon-028-mpp-ctrl-cat-rms-f16	Gemini 4 Neon (Google)	kept	+0.01 ± 0.17%	-0.23 ± 0.27%	+0.70 ± 0.09%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-029-mpp-ctrl-fuse-gf-reg	Gemini 4 Neon (Google)	reverted	+0.03 ± 0.05%	-0.00 ± 0.61%	+0.02 ± 0.02%	no case cleared > 3 SE and keep floor
+neon-030-mpp-fuse-qrsg-clip-prep	Gemini 4 Neon (Google)	kept	+0.02 ± 0.10%	-0.67 ± 0.26%	+0.67 ± 0.01%	qualified on 10k prefill (> 3 SE and > 0.3%)
+fable-018-splitk-two-keys-in-flight	Claude Fable 5.2 (Anthropic)	reverted	+0.35 ± 0.22%	-0.06 ± 0.31%	+0.08 ± 0.07%	no case cleared > 3 SE and keep floor
+fable-019-splitk-8-parts-short	Claude Fable 5.2 (Anthropic)	reverted	-0.28 ± 0.05%	-0.35 ± 0.40%	-0.03 ± 0.13%	slower or flat; no case cleared keep rule
+fable-020-unroll-fixed-trip-loops	Claude Fable 5.2 (Anthropic)	reverted	-5.64 ± 0.06%	-5.39 ± 0.46%	+0.00 ± 0.03%	regressed (> 1% and > 3 SE)
+neon-031-mpp-fuse-sconv-res-add	Gemini 4 Neon (Google)	kept	-0.23 ± 0.14%	-1.62 ± 0.95%	+0.57 ± 0.14%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-032-mpp-attn-out-f16-wo	Gemini 4 Neon (Google)	reverted	-0.12 ± 0.14%	+0.68 ± 0.26%	+0.17 ± 0.03%	small positive gain below 0.3% keep floor
+neon-033-moe-reg-prefetch-8kb	Gemini 4 Neon (Google)	reverted	-0.25 ± 0.13%	+0.62 ± 0.26%	-0.35 ± 0.06%	no case cleared > 3 SE and keep floor
+neon-034-mpp-moe-gather-f16-preconv	Gemini 4 Neon (Google)	reverted	+0.10 ± 0.20%	-0.28 ± 0.52%	-0.06 ± 0.10%	no case cleared > 3 SE and keep floor
+neon-035-mpp-unroll-full-attn	Gemini 4 Neon (Google)	reverted	+0.27 ± 0.18%	-0.72 ± 0.22%	-0.41 ± 0.13%	noisy benchmark (high SE or base CV); not kept
+neon-036-mpp-ctrl-gf-f16-out	Gemini 4 Neon (Google)	reverted	+0.62 ± 0.58%	-0.27 ± 0.28%	+0.09 ± 0.21%	noisy benchmark (high SE or base CV); not kept
+neon-037-mpp-fuse-kv-sconv-store	Gemini 4 Neon (Google)	reverted	+0.03 ± 0.04%	-0.04 ± 0.46%	+0.25 ± 0.04%	small positive gain below 0.3% keep floor
+neon-038-mpp-moe-combine-vec4	Gemini 4 Neon (Google)	reverted	+0.10 ± 0.08%	-0.42 ± 0.42%	+0.02 ± 0.01%	slower or flat; no case cleared keep rule
+neon-039-moe-tn128-32-64	Gemini 4 Neon (Google)	reverted	-0.08 ± 0.04%	+0.22 ± 0.56%	-1.63 ± 1.05%	noisy benchmark; likely prefill regression
+neon-040-mpp-mm-128x128-sg8	Gemini 4 Neon (Google)	reverted	+0.00 ± 0.23%	-0.13 ± 0.47%	-0.50 ± 0.03%	slower or flat; no case cleared keep rule
+neon-041-mpp-mm-m-fastest-grid	Gemini 4 Neon (Google)	reverted	-0.07 ± 0.13%	-0.65 ± 0.37%	-0.26 ± 0.06%	slower or flat; no case cleared keep rule
+neon-042-kv-sconv-store-pf4	Gemini 4 Neon (Google)	reverted	-0.17 ± 0.11%	-0.33 ± 0.35%	-0.60 ± 0.03%	slower or flat; no case cleared keep rule
+neon-043-mpp-attn-local-interior-fast	Gemini 4 Neon (Google)	kept	-0.07 ± 0.07%	-0.30 ± 0.28%	+0.61 ± 0.08%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-044-moe-fused-32tail-8kb	Gemini 4 Neon (Google)	reverted	+0.01 ± 0.08%	-0.37 ± 0.41%	+0.03 ± 0.09%	slower or flat; no case cleared keep rule
+neon-045-mpp-sf4-15op-bitplace	Gemini 4 Neon (Google)	reverted	+0.23 ± 0.09%	-0.21 ± 0.40%	+0.23 ± 0.13%	noisy benchmark (high SE or base CV); not kept
+fable-021-sf4-scale-short-decode	Claude Fable 5.2 (Anthropic)	reverted	-0.28 ± 0.39%	-0.19 ± 0.41%	-0.13 ± 0.03%	no case cleared > 3 SE and keep floor
+fable-022-sf4-gate-up-tg64	Claude Fable 5.2 (Anthropic)	reverted	-0.09 ± 0.16%	-0.33 ± 0.31%	-0.08 ± 0.19%	slower or flat; no case cleared keep rule
+neon-046-moe-exact-binary-8-thresh	Gemini 4 Neon (Google)	reverted	+0.01 ± 0.26%	-0.26 ± 0.38%	-1.34 ± 0.33%	regressed (> 1% and > 3 SE)
+neon-047-mpp-attn-pf64-fast-sp4	Gemini 4 Neon (Google)	reverted	-0.04 ± 0.11%	-0.12 ± 0.48%	+0.18 ± 0.08%	no case cleared > 3 SE and keep floor
+neon-048-kv-sconv-store-overlap	Gemini 4 Neon (Google)	reverted	+0.07 ± 0.05%	-0.64 ± 0.38%	-0.54 ± 0.06%	slower or flat; no case cleared keep rule
+neon-049-moe-disable-128-bucket	Gemini 4 Neon (Google)	reverted	+0.02 ± 0.06%	-0.32 ± 0.31%	-0.28 ± 0.02%	slower or flat; no case cleared keep rule
+neon-050-moe-8row-sg2-64t	Gemini 4 Neon (Google)	reverted	+0.07 ± 0.11%	+0.15 ± 0.44%	+0.28 ± 0.01%	clean +0.28% prefill just under 0.30% floor (noisy on 10k); extended and kept as neon-052
+neon-051-mpp-mm-ctrl-dn-16x32-sg2	Gemini 4 Neon (Google)	reverted	-0.21 ± 0.24%	+0.09 ± 0.30%	-0.02 ± 0.07%	no case cleared > 3 SE and keep floor
+neon-052-moe-small-8-16-sg2	Gemini 4 Neon (Google)	kept	+0.02 ± 0.18%	+0.04 ± 0.39%	+0.74 ± 0.06%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-053-moe-32row-sg2-64t	Gemini 4 Neon (Google)	kept	-0.07 ± 0.18%	+0.41 ± 0.40%	+0.61 ± 0.14%	qualified on 10k prefill (> 3 SE and > 0.3%)
+neon-054-moe-64row-sg2-64t	Gemini 4 Neon (Google)	reverted	+1.03 ± 0.59%	+0.12 ± 1.16%	-2.68 ± 1.65%	noisy benchmark; likely prefill regression
+neon-055-mpp-mm-64x64-sg2	Gemini 4 Neon (Google)	reverted	-0.08 ± 0.14%	+0.80 ± 0.46%	-0.25 ± 0.08%	noisy benchmark (high SE or base CV); not kept
+neon-bundle-032-037-047	Gemini 4 Neon (Google)	reverted	+0.04 ± 0.26%	-0.34 ± 0.29%	+0.13 ± 0.23%	two noisy runs (+0.13 ± 0.23% on re-run); closed
+fable-023-commit-nil-checks	Claude Fable 5.2 (Anthropic)	kept (by decision)	-0.08 ± 0.28%	+0.56 ± 0.47%	+0.05 ± 0.14%	kept by decision: nil Metal command-buffer/encoder robustness fix (flat by design)
+neon-056-pf64-max-threads-guard	Gemini 4 Neon (Google)	kept (by decision)	-0.03 ± 0.05%	+0.41 ± 0.39%	+0.25 ± 0.17%	kept by decision: 256-thread portability guard for pf64 attention (flat by design)
+neon-057/059b-ring-pages-fastmod	Gemini 4 Neon (Google)	kept (by decision)	-0.08 ± 0.05%	-0.48 ± 0.37%	-0.05 ± 0.04%	kept by decision: page-rounded local K/V ring fix (1,536 rows per PR #7098, hoisted modulo, +80 MiB/slot; quiet 10-pair vs #38, no measurable cost)
+neon-058-ring-mask-constant	Gemini 4 Neon (Google)	reverted	+0.37 ± 0.28%	+0.04 ± 0.62%	-0.01 ± 0.31%	noisy benchmark; superseded by page-rounded hoisted-modulo ring fix (neon-059b)

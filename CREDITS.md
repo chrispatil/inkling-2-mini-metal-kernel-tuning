@@ -1,0 +1,64 @@
+# Credits and sources
+
+Every outside project, paper, post, prompt source, hardware specification, and AI model that shaped this work is listed here.
+
+Where an outside engine is GPL-licensed (`inky`, `erisinky`), we took **ideas only**—no source code was copied into our MIT-licensed patches or harness.
+
+## Software and models
+
+| Source | Link | Licence | How it shaped this project |
+|---|---|---|---|
+| Strata (Niko1221 and contributors) | https://github.com/Niko1221/Strata | MIT | The inference engine we patch and benchmark (`v0.2.21`, `strata-inkling` 0.1.67); its built-in parity tools (`--dump-ref`, `--kld-eval`, `--ring-check`) became our correctness reference, and its own `hy4flash` commit (`fe6977c0d`) informed our two-buffer host commit (`fable-017`). |
+| Grasseed (Strata PR #7098, issue #7024) | https://github.com/Niko1221/Strata/pull/7098 | MIT | Page-rounded local K/V ring sizing (`1,536` rows at default chunk 512) and per-slot batch-splitting design adopted in our patch 39 (`0039-metal-size-the-local-K-V-ring-for-window-plus-chunk-.patch`), where we additionally hoisted the ring-index modulo out of the hot attention loops. |
+| Inkling 2 Mini (Thinking Machines Lab) | https://thinkingmachines.ai/news/inkling-2-mini | Apache-2.0 (per Artificial Analysis) | The target model. Weights belong to Thinking Machines Lab and are not redistributed here. |
+| inky (Glenn Fiedler, Rowan Claude, Eris) | https://github.com/robotgamedevelopers/inky | GPL-3.0-or-later | Ideas only, no code: lossless BF16 storage of F32 router/controller matrices (re-implemented independently in `astra-020`), plus ideas considered for controller/expert fusion, long-context split policy, and multi-lane serving. |
+| erisinky (Eris) | https://github.com/Eriskii/erisinky | GPL-3.0-or-later (via `inky`) | Upstream of `inky`; ideas only, no code. |
+| autoresearch (Andrej Karpathy) | https://github.com/karpathy/autoresearch | — | The automated loop pattern: fixed budget, written rulebook (`program.md`), single benchmark, mechanical keep-or-revert. Pattern only, no code. |
+| llama.cpp (`ggml-metal`) | https://github.com/ggml-org/llama.cpp | MIT | Earlier baseline comparison, plus ideas only (no code): chunked command-buffer commits (PR #32947, informing `fable-017`), table-free E2M1 decode, 64-thread groups, barrier analysis, and split-K partition rules. |
+| MLX and `mlx-lm` (Apple) | https://github.com/ml-explore/mlx , https://github.com/ml-explore/mlx-lm | MIT | Ideas only, no code: chunked command-buffer commits, FP4/FP8 GEMV structure, table-free FP4 decode (`fp_quantized.h`), GQA head packing, and split-K sizing. |
+| `metal-flash-attention` & `metal-benchmarks` (Philip Turner) | https://github.com/philipturner/metal-flash-attention , https://github.com/philipturner/metal-benchmarks | MIT | Apple GPU architecture facts and tuning intuition (Apple9 GEMM limits, per-core register/threadgroup-memory ceilings, command concurrency). |
+| `lithos-metal` (LithosAI) | https://github.com/lithos-ai/lithos-metal | Apache-2.0 | M3-class NVFP4 decode-GEMV measurements and dispatch/barrier probes used to calibrate expectations for our SF4 MoE kernels. |
+| oMLX (Jun Kim / jundot and contributors) | https://github.com/jundot/omlx , https://omlx.ai | Apache-2.0 | Ideas only, no code: reviewed v0.8.1–v0.8.4 Inkling 2 Mini optimisations to check what we had not yet tried, and compared our tuned Strata build against `oMLX` 0.8.2 through each server's API on this Mac. |
+| tinygrad | https://github.com/tinygrad/tinygrad | MIT | Idea only: indirect command buffer replay pattern in `ops_metal.py`. |
+| candle (Hugging Face) | https://github.com/huggingface/candle | MIT / Apache-2.0 | Idea only: periodic command-buffer flushing (`candle-metal-kernels`). |
+
+## Posts, papers, and hardware specifications
+
+| Source | Link | How it shaped this project |
+|---|---|---|
+| Tim Kellogg, Bluesky post (2026-11-24) | https://bsky.app/profile/timkellogg.me/post/3n332xc4z2c2s | The spark for this project: putting GPT-6.2 Astra (his nickname: "mathstra") in a loop optimizing Inkling Metal shaders on an M5 Pro (~35 → ~80 tok/s with speculative decoding on). |
+| Tim Kellogg, Bluesky posts on oMLX (2026-11-26) | https://bsky.app/profile/timkellogg.me/post/3n3a6ma7msk2k , https://bsky.app/profile/timkellogg.me/post/3n3a6q4emkc2k | Noted that his loop targeted oMLX and pointed us to oMLX v0.8.4 for cross-checking ideas (and a planned future comparison). |
+| Artificial Analysis, "Inkling 2 Mini" | https://artificialanalysis.ai/articles/inkling-2-mini | Model architecture facts (26B total / ~5.4B active parameters; 12 of 24 layers run three times). |
+| Thinking Machines Lab, "Introducing Inkling 2 Mini" | https://thinkingmachines.ai/news/inkling-2-mini | Model facts and release background. |
+| Liu et al., "Decoding Looped Transformers Better for (Almost) Free" (LoopCD), Apple, arXiv 2610.02185 | https://arxiv.org/abs/2610.02185 | Tested on Inkling 2 Mini in teacher-forced screens (negative: 2 loops +0.55 nats/token, every guidance setting worse than plain decoding; not adopted). |
+| BaseRT, arXiv 2607.00501 | https://arxiv.org/abs/2607.00501 | Read for GPU-side multi-step decode chaining (not implemented). |
+| Apple, "Explore GPU advancements in M3 and A17 Pro" (Tech Talk 111375) & Metal documentation | https://developer.apple.com/videos/play/tech-talks/111375 | Apple Silicon M3 hardware architecture facts (dynamic caching, parallel ALU issue, Metal events and command buffers). |
+| Apple (via published specifications) | — | Memory-bandwidth specs: M3 Max 400 GB/s, M5 Pro up to 307 GB/s. |
+| `mlx-lm` PRs #2061 and #2086 (jundot) | https://github.com/ml-explore/mlx-lm/pull/2086 | Reference numbers for fused vs plain MLX Inkling 2 Mini kernels on M3 Ultra (read, not used). |
+| LithosAI blog & Tellusim "MultiDrawIndirect and Metal" | https://www.lithosai.com/blog/lithos-metal , https://tellusim.com/metal-mdi | Background reading on Metal dispatch overhead and indirect command buffer costs. |
+| Simon Willison, "details-summary" pattern | — | Inspired our layered README style: plain prose on top, technical detail folded one level deep in `<details><summary>` blocks. |
+
+## Prompt texts used by the gate and benchmarks
+
+*(The five prompt texts ship with the automation harness in a later release; their sources are credited here upfront.)*
+
+| Prompt (harness path) | Source & licence |
+|---|---|
+| `loop/prompts/text/poetry.txt` | Excerpt from Walt Whitman, *Song of Myself* (Sections 1–2, 1891–92 edition, public domain). |
+| `loop/prompts/text/code.txt` | Excerpt from Strata's `terminal/serve/inkling_dialect.py` (MIT). |
+| `loop/prompts/text/long.txt` | Excerpt from Strata's `docs/TROUBLESHOOTING.md` and `README.md` (MIT). |
+| `loop/prompts/text/tool_call.txt` | Synthetic flight-search prompt formatted with Inkling 2 Mini's `chat_template.jinja` (Apache-2.0). |
+| `loop/prompts/text/factual.txt` | Original short prose on the Rhine written for this harness (MIT). |
+
+## Tools and AI contributors
+
+| Contributor | Role |
+|---|---|
+| Prime Agent (Prime Intellect) | Agent harness everything ran inside. |
+| GPT-6.2 Astra (OpenAI) | Patch author: wrote 49 candidate patches (12 kept), establishing the early decode gains (router selection, split-K attention, cooperative F32 GEMVs, lossless BF16 views, AttnRes pair groups); also ran edge-case review of Fable's 10 patches. |
+| Claude Fable 5.2 (Anthropic) | Patch author: wrote 28 candidate patches (10 speed keeps + `fable-023` nil-encoder fix), focusing on single-token decode barrier-group removal, wide 1024-thread vector kernels, dispatch-list reuse, and overlapped two-buffer host commits; also ran edge-case review of the 15 non-Fable later patches (uncovering the stock ring bug). |
+| Gemini 4 Neon (Google) | Patch author: wrote 60+ candidate patches (14 speed keeps + `neon-056` portability guard + patch 39 ring fix), driving the bit-exact prefill speedups (MoE 8-row and 2-SIMD-group tiles, attention fast paths, table-free SF4 and E4M3 dequant, prefill fusions); also helped write this public repository. |
+| Claude Sonnet 5.5 (Anthropic) | Built the automation and verification harness (engine hooks, loop runner, gate, per-visit check, long-context window, profiling hooks, GPQA/IFEval quality runner, noise audit) and led the research synthesis. |
+| Claude Haiku 5.5 (Anthropic) | Ran six read-only research passes across public Metal inference engines and papers to populate the ideas ledger. |
+| GPT-6.1 Terra (OpenAI) | Mapped Strata v0.2.21's Inkling Metal kernels before tuning began, ran adversarial reviews of the runner and engine hooks, and wrote the `inky` study. |
+| Claude (Anthropic) | Orchestration, planning, coordination, edge-case code review of early kept patches, and decisions with Chris. |

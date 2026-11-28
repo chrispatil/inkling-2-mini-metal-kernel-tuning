@@ -1,0 +1,171 @@
+From 02d5b0d29dd3d81d4e137addc928a8c947095f96 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 23:59:46 -0500
+Subject: [PATCH 34/39] metal: add an unmasked fast path to local prefill
+ attention
+
+Interior blocks of sliding-window attention (88% of them) skip masking
+and read the relative table directly with vector loads. FP32 arithmetic
+unchanged.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.61% (SE
+0.08).
+
+Candidate: neon-043-mpp-attn-local-interior-fast
+Written-by: Gemini 4 Neon (Google)
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 107 ++++++++++++++----
+ 1 file changed, 83 insertions(+), 24 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 4ed2c2e95..8395c73ba 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -1035,7 +1035,8 @@ kernel void ink_mpp_relpos_gqa_pf(
+     uint2 tgp [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+     threadgroup half sKV[64 * 128];   // 16 KB: holds K[64,128], then sS[32,64] (8KB float), then V[64,128], then sO[32,128] (16KB float)
+-    threadgroup half sP[32 * 64];     // 4 KB
++    threadgroup half4 sP4[32 * 16];   // 4 KB (8-byte aligned for half4 stores)
++    threadgroup half* sP = reinterpret_cast<threadgroup half*>(sP4);
+     threadgroup half sR[32 * 16];     // 1 KB
+     threadgroup float sm[32], sl[32], sc[32];
+     threadgroup atomic_uint any_rescale;
+@@ -1095,19 +1096,32 @@ kernel void ink_mpp_relpos_gqa_pf(
+     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
+ 
+     for (int k0 = k_min; k0 < k_max; k0 += 64) {
++        const bool full_k = (k0 + 63 < k_max);
+         // 1. Stage K[64, 128] into sKV (128 threads x 8 uint4 = 64*128 halfs)
+-        for (int p = 0; p < 8; ++p) {
+-            const uint idx = uint(p * 128) + tid;
+-            const uint kr = idx >> 4;
+-            const uint kc = (idx & 15u) << 3;
+-            const int kpos = k0 + int(kr);
+-            uint4 kv = uint4(0u);
+-            if (kpos < k_max) {
++        if (full_k) {
++            for (int p = 0; p < 8; ++p) {
++                const uint idx = uint(p * 128) + tid;
++                const uint kr = idx >> 4;
++                const uint kc = (idx & 15u) << 3;
++                const int kpos = k0 + int(kr);
+                 const int kidx = A.is_swa ? (kpos & 1023) : kpos;
+                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
+-                kv = *((device const uint4*)(k_cache + off));
++                *((threadgroup uint4*)(sKV + kr * 128u + kc)) = *((device const uint4*)(k_cache + off));
++            }
++        } else {
++            for (int p = 0; p < 8; ++p) {
++                const uint idx = uint(p * 128) + tid;
++                const uint kr = idx >> 4;
++                const uint kc = (idx & 15u) << 3;
++                const int kpos = k0 + int(kr);
++                uint4 kv = uint4(0u);
++                if (kpos < k_max) {
++                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                    const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + kc;
++                    kv = *((device const uint4*)(k_cache + off));
++                }
++                *((threadgroup uint4*)(sKV + kr * 128u + kc)) = kv;
+             }
+-            *((threadgroup uint4*)(sKV + kr * 128u + kc)) = kv;
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+@@ -1145,6 +1159,33 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 } else {
+                     for (int e = 0; e < 16; ++e) vals[e] = -INFINITY;
+                 }
++            } else if (A.is_swa && (k0 + 63 <= qpos0) && ((qpos0 + 31 - k0) < A.swa_win) && (A.swa_win <= A.rel_extent)) {
++                // Branchless interior local-attention path (15/17 = 88% of SWA blocks): direct L1 rel_proj_t + float4 sF!
++                if (r_ok) {
++                    const half4 r0 = *((threadgroup half4*)(sR + r * 16 + 0));
++                    const half4 r1 = *((threadgroup half4*)(sR + r * 16 + 4));
++                    const half4 r2 = *((threadgroup half4*)(sR + r * 16 + 8));
++                    const half4 r3 = *((threadgroup half4*)(sR + r * 16 + 12));
++                    const float4 rf0 = float4(r0), rf1 = float4(r1), rf2 = float4(r2), rf3 = float4(r3);
++                    threadgroup const float4* sf4 = (threadgroup const float4*)(sF + r * 64 + lane4 * 16);
++                    const int d_start = (qpos0 + r) - (k0 + lane4 * 16);
++                    device const half4* rp = (device const half4*)(rel_proj_t + (size_t)d_start * 16);
++                    for (int q = 0; q < 4; ++q) {
++                        const float4 sv = sf4[q];
++                        const float x0 = sv.x + (dot(rf0, float4(rp[0]))   + dot(rf1, float4(rp[1]))   + dot(rf2, float4(rp[2]))   + dot(rf3, float4(rp[3])));
++                        const float x1 = sv.y + (dot(rf0, float4(rp[-4]))  + dot(rf1, float4(rp[-3]))  + dot(rf2, float4(rp[-2]))  + dot(rf3, float4(rp[-1])));
++                        const float x2 = sv.z + (dot(rf0, float4(rp[-8]))  + dot(rf1, float4(rp[-7]))  + dot(rf2, float4(rp[-6]))  + dot(rf3, float4(rp[-5])));
++                        const float x3 = sv.w + (dot(rf0, float4(rp[-12])) + dot(rf1, float4(rp[-11])) + dot(rf2, float4(rp[-10])) + dot(rf3, float4(rp[-9])));
++                        rp -= 16;
++                        vals[q * 4 + 0] = x0;
++                        vals[q * 4 + 1] = x1;
++                        vals[q * 4 + 2] = x2;
++                        vals[q * 4 + 3] = x3;
++                        mx = max(mx, max(max(x0, x1), max(x2, x3)));
++                    }
++                } else {
++                    for (int e = 0; e < 16; ++e) vals[e] = -INFINITY;
++                }
+             } else {
+                 const int qpos = qpos0 + r;
+                 const half4 r0 = *((threadgroup half4*)(sR + r * 16 + 0));
+@@ -1174,11 +1215,17 @@ kernel void ink_mpp_relpos_gqa_pf(
+             const float mn = max(m_old, mx);
+             const float corr = (m_old == -INFINITY) ? 0.0f : ((m_old == mn) ? 1.0f : exp(m_old - mn));
+             float ps = 0.0f;
+-            threadgroup half* sp_row = sP + r * 64 + lane4 * 16;
+-            for (int e = 0; e < 16; ++e) {
+-                const float p = (vals[e] > -1e29f) ? exp(vals[e] - mn) : 0.0f;
+-                ps += p;
+-                sp_row[e] = half(p);
++            threadgroup half4* sp4 = sP4 + r * 16 + lane4 * 4;
++            for (int q = 0; q < 4; ++q) {
++                const float p0 = (vals[q * 4 + 0] > -1e29f) ? exp(vals[q * 4 + 0] - mn) : 0.0f;
++                ps += p0;
++                const float p1 = (vals[q * 4 + 1] > -1e29f) ? exp(vals[q * 4 + 1] - mn) : 0.0f;
++                ps += p1;
++                const float p2 = (vals[q * 4 + 2] > -1e29f) ? exp(vals[q * 4 + 2] - mn) : 0.0f;
++                ps += p2;
++                const float p3 = (vals[q * 4 + 3] > -1e29f) ? exp(vals[q * 4 + 3] - mn) : 0.0f;
++                ps += p3;
++                sp4[q] = half4(half(p0), half(p1), half(p2), half(p3));
+             }
+             ps += simd_shuffle_xor(ps, ushort(1));
+             ps += simd_shuffle_xor(ps, ushort(2));
+@@ -1202,18 +1249,30 @@ kernel void ink_mpp_relpos_gqa_pf(
+         }
+ 
+         // 5. Stage V[64, 128] into sKV and accumulate O += P @ V
+-        for (int p = 0; p < 8; ++p) {
+-            const uint idx = uint(p * 128) + tid;
+-            const uint vr = idx >> 4;
+-            const uint vc = (idx & 15u) << 3;
+-            const int kpos = k0 + int(vr);
+-            uint4 vv = uint4(0u);
+-            if (kpos < k_max) {
++        if (full_k) {
++            for (int p = 0; p < 8; ++p) {
++                const uint idx = uint(p * 128) + tid;
++                const uint vr = idx >> 4;
++                const uint vc = (idx & 15u) << 3;
++                const int kpos = k0 + int(vr);
+                 const int kidx = A.is_swa ? (kpos & 1023) : kpos;
+                 const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + vc;
+-                vv = *((device const uint4*)(v_cache + off));
++                *((threadgroup uint4*)(sKV + vr * 128u + vc)) = *((device const uint4*)(v_cache + off));
++            }
++        } else {
++            for (int p = 0; p < 8; ++p) {
++                const uint idx = uint(p * 128) + tid;
++                const uint vr = idx >> 4;
++                const uint vc = (idx & 15u) << 3;
++                const int kpos = k0 + int(vr);
++                uint4 vv = uint4(0u);
++                if (kpos < k_max) {
++                    const int kidx = A.is_swa ? (kpos & 1023) : kpos;
++                    const size_t off = ((slot_kv_base + kidx) * 8 + kh) * 128 + vc;
++                    vv = *((device const uint4*)(v_cache + off));
++                }
++                *((threadgroup uint4*)(sKV + vr * 128u + vc)) = vv;
+             }
+-            *((threadgroup uint4*)(sKV + vr * 128u + vc)) = vv;
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         opPV.run(tP, tKV, accO);

@@ -1,0 +1,63 @@
+From 55d3010113534762654665a3daeae0d8a277764c Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 22:47:06 -0500
+Subject: [PATCH 12/39] metal: count MoE routing pairs with a threadgroup
+ histogram
+
+Each pair is counted once into a 128-bin integer histogram instead of
+every expert scanning all pairs. Integer counts are order-independent,
+so outputs are unchanged.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +1.68% (SE
+0.25).
+
+Candidate: astra-034-parallel-plan-count
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ engine/src/inkling2/metal/ink_metal_codecs.metal | 11 +++++++++--
+ engine/src/inkling2/metal/ink_metal_mpp.metal    | 11 +++++++++--
+ 2 files changed, 18 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index 52d6a91c0..8559bd183 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -1953,8 +1953,15 @@ kernel void ink_moe_plan(
+     threadgroup int sg_u[4];
+     threadgroup int sg_p[4];
+     threadgroup int sg_t[4];
+-    int c = 0;
+-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
++    threadgroup atomic_uint count[128];
++    atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int i = int(e); i < P; i += 128) {
++        const uint id = uint(topk_idx[i]);
++        if (id < 128u) atomic_fetch_add_explicit(&count[id], 1u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const int c = int(atomic_load_explicit(&count[e], memory_order_relaxed));
+     const int has = c > 0 ? 1 : 0;
+     const int nt = (c + 31) >> 5;
+     const int ex_u = simd_prefix_exclusive_sum(has);
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 1a485bf58..e36bfd25f 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -433,8 +433,15 @@ kernel void ink_mpp_moe_plan(
+     threadgroup int sg_32[4];
+     threadgroup int sg_16[4];
+ 
+-    int c = 0;
+-    for (int i = 0; i < P; ++i) if (topk_idx[i] == int(e)) ++c;
++    threadgroup atomic_uint count[128];
++    atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int i = int(e); i < P; i += 128) {
++        const uint id = uint(topk_idx[i]);
++        if (id < 128u) atomic_fetch_add_explicit(&count[id], 1u, memory_order_relaxed);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const int c = int(atomic_load_explicit(&count[e], memory_order_relaxed));
+ 
+     // Exact 4-bucket binary tile decomposition (128 / 64 / 32 / 16): <= 15 wasted rows/expert (<4.5% waste at P=1024!)
+     int n128 = 0, n64 = 0, n32 = 0, n16 = 0;

@@ -1,0 +1,97 @@
+From c42359b30772e95b7046117d755a8b6f260072ca Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:25:57 -0500
+Subject: [PATCH 29/39] metal: commit the first decode dispatches while
+ encoding the rest
+
+A single-token step is two command buffers; the first 64 dispatches (to
+the next barrier) are committed while the CPU encodes the rest, hiding
+about 0.47 ms of encode time per token.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++2.53% (SE 0.18), decode (10k context) +3.25% (SE 0.18).
+
+Candidate: fable-017-commit-head-while-encoding
+Written-by: Claude Fable 5.2 (Anthropic)
+---
+ engine/metal/src/mtl_rt.h                    |  5 +++
+ engine/metal/src/mtl_rt.mm                   | 36 ++++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h |  3 +-
+ 3 files changed, 43 insertions(+), 1 deletion(-)
+
+diff --git a/engine/metal/src/mtl_rt.h b/engine/metal/src/mtl_rt.h
+index 6d26f855a..8d331da2a 100644
+--- a/engine/metal/src/mtl_rt.h
++++ b/engine/metal/src/mtl_rt.h
+@@ -123,6 +123,11 @@ public:
+     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
+     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
+     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
++    // run_graph in two command buffers on the same queue: the first `head` dispatches (extended to the next dispatch
++    // with `barrier` set, so the cut stands where a barrier stood and splits no overlapping pair) are committed before
++    // the rest is encoded, and the GPU runs them while the host encodes.  Returns the time from the first buffer's GPU
++    // start to the second's GPU end.
++    double run_graph_head(const std::vector<Dispatch>& ds, size_t head);
+     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
+     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
+     void* run_graph_async(const std::vector<Dispatch>& ds);
+diff --git a/engine/metal/src/mtl_rt.mm b/engine/metal/src/mtl_rt.mm
+index d33407ec0..5877b13c7 100644
+--- a/engine/metal/src/mtl_rt.mm
++++ b/engine/metal/src/mtl_rt.mm
+@@ -485,6 +485,42 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+     }
+ }
+ 
++double Context::run_graph_head(const std::vector<Dispatch>& ds, size_t head) {
++    static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
++    size_t cut = std::min(head, ds.size());
++    while (cut < ds.size() && !ds[cut].barrier) ++cut;
++    if (cut == 0 || cut == ds.size()) return run_graph(ds);
++    @autoreleasepool {
++        id<MTLCommandBuffer> part[2];
++        for (int s = 0; s < 2; ++s) {
++            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
++            part[s] = [impl_->q commandBufferWithUnretainedReferences];
++            id<MTLComputeCommandEncoder> enc = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++            for (size_t i = begin; i < end; ++i) {
++                if (i > begin && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
++                encode(enc, ds[i]);
++            }
++            [enc endEncoding];
++            [part[s] commit];   // (the queue runs its buffers in the order they were committed)
++        }
++        impl_->touch();
++        id<MTLCommandBuffer> cb = part[1];
++        if (spin) {
++            const auto t0 = std::chrono::steady_clock::now();
++            while (cb.status < MTLCommandBufferStatusCompleted &&
++                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
++        }
++        if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
++        for (int s = 0; s < 2; ++s) {
++            if (part[s].status != MTLCommandBufferStatusCompleted) {
++                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[part[s].error localizedDescription] UTF8String]);
++                std::exit(5);
++            }
++        }
++        return part[1].GPUEndTime - part[0].GPUStartTime;
++    }
++}
++
+ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
+     @autoreleasepool {
+         if (impl_->q2 == nil) impl_->q2 = [impl_->dev newCommandQueue];
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index c1fdf603c..71273c552 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2370,7 +2370,8 @@ struct InkMetalRunner {
+         }   // !reuse_ds
+ 
+         // Execute ALL 48 visits in ONE Metal command buffer!
+-        last_gpu_ms = cx->run_graph(ds) * 1e3;
++        // Single token: the first visits go to the GPU as their own command buffer while the rest of the list is encoded.
++        last_gpu_ms = (M == 1 ? cx->run_graph_head(ds, 64) : cx->run_graph(ds)) * 1e3;
+ 
+         // Update latest f_rnn per slot if taps were captured (tree mode commits via commit_tree_path!)
+         if (step.capture_taps && use_dspark && !is_tree) {

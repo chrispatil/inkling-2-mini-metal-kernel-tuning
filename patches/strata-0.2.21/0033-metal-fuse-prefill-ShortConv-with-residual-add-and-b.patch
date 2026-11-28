@@ -1,0 +1,145 @@
+From a327f780a9297d34874e8b186b0e5c02fc2e5603 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 18:26:04 -0500
+Subject: [PATCH 33/39] metal: fuse prefill ShortConv with residual add and
+ block save
+
+For attention and MLP outputs, removes 104 dispatches and about 900 MB
+of intermediate traffic per chunk. Same arithmetic.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.57% (SE
+0.14). Also decode (10k context) -1.62% (SE 0.95).
+
+Candidate: neon-031-mpp-fuse-sconv-res-add
+Written-by: Gemini 4 Neon (Google)
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 34 +++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 49 ++++++++++++++-----
+ 2 files changed, 72 insertions(+), 11 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index a0a1aaf2b..4f973d2e1 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -899,6 +899,40 @@ kernel void ink_sconv4_prefill_single(
+     }
+     y_out[(size_t)m * C + c] = (cur + acc) * scale;
+ }
++// Fused single-slot prefill static 4-tap ShortConv + residual add (or block boundary save + reset)
++// Eliminates intermediate b_wo / b_moe_out FP32 write+read and separate ink_add / ink_copy_f32 dispatches!
++// grid (M, ceil(C/256), 1), 256 threads
++kernel void ink_sconv4_prefill_res(
++    device const float* x_in        [[buffer(0)]],
++    device const float* static_w    [[buffer(1)]],
++    device const float* hist_pool   [[buffer(2)]],
++    device float* cur_buf           [[buffer(3)]],
++    device float* block_dst         [[buffer(4)]],
++    constant int& slot              [[buffer(5)]],
++    constant int& M                 [[buffer(6)]],
++    constant int& C                 [[buffer(7)]],
++    constant int& save_blk          [[buffer(8)]],
++    uint2 tgp [[threadgroup_position_in_grid]],
++    uint tid  [[thread_index_in_threadgroup]]) {
++    const int m = int(tgp.x);
++    const int c = int(tgp.y) * 256 + int(tid);
++    if (m >= M || c >= C) return;
++    device const float* h = hist_pool + (size_t)slot * 3 * C;
++    const size_t off = (size_t)m * C + c;
++    const float cur = x_in[off];
++    const float h2 = (m >= 1) ? x_in[(size_t)(m - 1) * C + c] : h[2 * C + c];
++    const float h1 = (m >= 2) ? x_in[(size_t)(m - 2) * C + c] : h[(1 + m) * C + c];
++    const float h0 = (m >= 3) ? x_in[(size_t)(m - 3) * C + c] : h[m * C + c];
++    const float4 sw = *((device const float4*)(static_w + (size_t)c * 4));
++    const float acc = h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w;
++    const float y = (cur + acc) * 0.4472135954999579f;
++    if (save_blk) {
++        block_dst[off] = cur_buf[off];
++        cur_buf[off] = y;
++    } else {
++        cur_buf[off] = cur_buf[off] + y;
++    }
++}
+ 
+ // Update hist_pool[slot] after ink_sconv4_prefill_single (grid ceil(C/256), 256 threads)
+ kernel void ink_sconv4_prefill_commit(
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index d179bdf11..46c211a8f 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -142,7 +142,7 @@ struct InkMetalRunner {
+ 
+     mtl::Pipeline p_emb_bf16, p_emb_q8;
+     mtl::Pipeline p_attn_res_mix, p_attn_res_mix_norm, p_ctrl_cat, p_ctrl_apply, p_ctrl_gf_64, p_ctrl_fuse_norm, p_rms_norm, p_add;
+-    mtl::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_commit;
++    mtl::Pipeline p_sconv4_multi, p_sconv4_attn_res, p_moe_red8_sconv_add, p_sconv4_pf, p_sconv4_pf_res, p_sconv4_pf_commit;
+     mtl::Pipeline p_sconv4_tree, p_sconv4_attn_res_tree, p_sconv4_mlp_add_tree, p_sconv4_tree_commit;
+     mtl::Pipeline p_qr_clip_tau, p_kv_store_f16, p_sconv_kv_store_m1, p_kv_store_tree_f16, p_kv_tree_commit_f16;
+     mtl::Pipeline p_relpos_gqa, p_relpos_gqa_splitk, p_relpos_gqa_splitk_red, p_relpos_tree_gqa_splitk;
+@@ -358,6 +358,7 @@ struct InkMetalRunner {
+         p_sconv4_attn_res     = cx->pipeline(lib_ops, "ink_sconv4_attn_res");
+         p_moe_red8_sconv_add  = cx->pipeline(lib_ops, "ink_moe_red8_sconv_add");
+         p_sconv4_pf           = cx->pipeline(lib_ops, "ink_sconv4_prefill_single");
++        p_sconv4_pf_res       = cx->pipeline(lib_ops, "ink_sconv4_prefill_res");
+         p_sconv4_pf_commit    = cx->pipeline(lib_ops, "ink_sconv4_prefill_commit");
+         p_sconv4_tree         = cx->pipeline(lib_ops, "ink_sconv4_tree");
+         p_sconv4_attn_res_tree = cx->pipeline(lib_ops, "ink_sconv4_attn_res_tree");
+@@ -1744,17 +1745,25 @@ struct InkMetalRunner {
+                 ds.push_back(std::move(d));
+                 if (is_blk) ++n_blocks;
+             } else if (n_active_slots == 1 && M >= 16 && !save_ring) {
+-                push_sconv(b_wo_raw, sc_lbase + InkMetalModel::kSconvAttnOff, b_kd_taps, sc_hist_attn[visit], sc_ring_attn[visit], b_wo, D, 0, true);
+-                if (is_blk) {
+-                    push_copy(mtl::Arg::B(b_cur), mtl::Arg::B(b_blocks, (size_t)n_blocks * block_stride * 4), M_stride);
+-                    ++n_blocks;
+-                    push_copy(mtl::Arg::B(b_wo), mtl::Arg::B(b_cur), M_stride);
+-                } else {
+-                    mtl::Dispatch d;
+-                    d.p = &p_add; d.grid[0] = (uint32_t)((M_stride + 255) / 256); d.tg[0] = 256;
+-                    d.args = {mtl::Arg::B(b_cur), mtl::Arg::B(b_wo), mtl::Arg::B(b_cur), mtl::Arg::V(M_stride)};
+-                    ds.push_back(std::move(d));
++                int s0 = as_p[0], sb_i = is_blk ? 1 : 0;
++                {
++                    mtl::Dispatch d1;
++                    d1.p = &p_sconv4_pf_res;
++                    d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
++                    d1.args = {mtl::Arg::B(b_wo_raw), mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvAttnOff) * 4),
++                               mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::B(b_cur),
++                               mtl::Arg::B(b_blocks, (size_t)(is_blk ? n_blocks : 0) * block_stride * 4),
++                               mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
++                    ds.push_back(std::move(d1));
++                }
++                {
++                    mtl::Dispatch d2;
++                    d2.p = &p_sconv4_pf_commit;
++                    d2.grid[0] = (uint32_t)((D + 255) / 256); d2.tg[0] = 256;
++                    d2.args = {mtl::Arg::B(b_wo_raw), mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D)};
++                    ds.push_back(std::move(d2));
+                 }
++                if (is_blk) ++n_blocks;
+             } else {
+                 int sb_i = is_blk ? 1 : 0;
+                 mtl::Dispatch d;
+@@ -1997,6 +2006,24 @@ struct InkMetalRunner {
+                               mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::B(b_tree_parent),
+                               mtl::Arg::B(sc_ring_mlp[visit]), mtl::Arg::B(b_cur), mtl::Arg::V(s0)};
+                     ds.push_back(std::move(d));
++                } else if (n_active_slots == 1 && M >= 16 && !save_ring) {
++                    int s0 = as_p[0], sb_i = 0;
++                    {
++                        mtl::Dispatch d1;
++                        d1.p = &p_sconv4_pf_res;
++                        d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
++                        d1.args = {mtl::Arg::B(b_moe_raw), mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvMlpOff) * 4),
++                                   mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::B(b_cur), mtl::Arg::B(b_blocks),
++                                   mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
++                        ds.push_back(std::move(d1));
++                    }
++                    {
++                        mtl::Dispatch d2;
++                        d2.p = &p_sconv4_pf_commit;
++                        d2.grid[0] = (uint32_t)((D + 255) / 256); d2.tg[0] = 256;
++                        d2.args = {mtl::Arg::B(b_moe_raw), mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D)};
++                        ds.push_back(std::move(d2));
++                    }
+                 } else {
+                     push_sconv(b_moe_raw, sc_lbase + InkMetalModel::kSconvMlpOff, b_kd_taps, sc_hist_mlp[visit], sc_ring_mlp[visit], b_moe_out, D, 0, true);
+                     {
