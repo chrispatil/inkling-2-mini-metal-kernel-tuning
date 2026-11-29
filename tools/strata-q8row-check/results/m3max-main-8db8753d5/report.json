@@ -1,0 +1,260 @@
+{
+ "binaries": {
+  "unfixed": {
+   "path": "build-unfixed/strata-inkling",
+   "sha256": "46075837e764b73402bc89cef4f877b94479d7ef18b7c2e3831721ee63f496a7"
+  },
+  "fixed": {
+   "path": "build-fixed/strata-inkling",
+   "sha256": "124c284896a3c8bc9aedc5ca0a77d9ae25a9e8451448000f4c81066c45c64436"
+  },
+  "oracle_unfixed": {
+   "path": "build-oracle-unfixed/strata-inkling",
+   "sha256": "fba43d46265be11f5bda53b05b1809226e8f980cbe25e1c59ac6318e925cd786"
+  },
+  "oracle_fixed": {
+   "path": "build-oracle-fixed/strata-inkling",
+   "sha256": "c4f7247dbf5a98be32897051d733df5789d3dea9b09b2b8cb8da4d51af06e9f2"
+  }
+ },
+ "checks": [
+  {
+   "check": "A. oracle, unfixed engine, SQ-20: unembed rows addressed correctly",
+   "ok": true,
+   "detail": "0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)"
+  },
+  {
+   "check": "A. oracle, unfixed engine, UQ8: unembed rows addressed correctly",
+   "ok": true,
+   "detail": "0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)"
+  },
+  {
+   "check": "A. oracle, unfixed engine, UQ8P: wrong rows (this is the bug)",
+   "ok": true,
+   "detail": "13 of 24 comparisons fail; one-hot logits equal to the stored weight: 1721 of 200058 (first input), 1717 of 200058 (last input)"
+  },
+  {
+   "check": "A. oracle, fixed engine, SQ-20: unembed rows addressed correctly",
+   "ok": true,
+   "detail": "0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)"
+  },
+  {
+   "check": "A. oracle, fixed engine, UQ8: unembed rows addressed correctly",
+   "ok": true,
+   "detail": "0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)"
+  },
+  {
+   "check": "A. oracle, fixed engine, UQ8P: unembed rows addressed correctly",
+   "ok": true,
+   "detail": "0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)"
+  },
+  {
+   "check": "B. forwards of 1: SQ-20, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 5e8dc054b850b161"
+  },
+  {
+   "check": "B. forwards of 1: SQ-15, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 b44577fb515b152c"
+  },
+  {
+   "check": "B. forwards of 1: UQ8, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 7fb329f1da8b6988"
+  },
+  {
+   "check": "B. forwards of 1: fixed engine, UQ8P == UQ8, byte for byte",
+   "ok": true,
+   "detail": "sha256 7fb329f1da8b6988"
+  },
+  {
+   "check": "B. forwards of 1: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)",
+   "ok": true,
+   "detail": "{\"rows\": 128, \"kl_mean\": 24.6566, \"kl_max\": 37.3713, \"top1_agree\": 0.0, \"max_abs_diff\": 52.3725}"
+  },
+  {
+   "check": "B. forwards of 4: SQ-20, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 4c6bcc369955cb26"
+  },
+  {
+   "check": "B. forwards of 4: SQ-15, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 181f3bb3c5e95b84"
+  },
+  {
+   "check": "B. forwards of 4: UQ8, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 997f6945c8249eae"
+  },
+  {
+   "check": "B. forwards of 4: fixed engine, UQ8P == UQ8, byte for byte",
+   "ok": true,
+   "detail": "sha256 997f6945c8249eae"
+  },
+  {
+   "check": "B. forwards of 4: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)",
+   "ok": true,
+   "detail": "{\"rows\": 128, \"kl_mean\": 24.6662, \"kl_max\": 37.1939, \"top1_agree\": 0.0, \"max_abs_diff\": 52.3735}"
+  },
+  {
+   "check": "B. forwards of 32: SQ-20, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 f4a331e8ec2797ac"
+  },
+  {
+   "check": "B. forwards of 32: SQ-15, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 d1d43bc3fca5e33d"
+  },
+  {
+   "check": "B. forwards of 32: UQ8, fixed engine == unfixed engine, byte for byte",
+   "ok": true,
+   "detail": "sha256 972903c5c59f0af0"
+  },
+  {
+   "check": "B. forwards of 32: fixed engine, UQ8P == UQ8, byte for byte",
+   "ok": true,
+   "detail": "sha256 972903c5c59f0af0"
+  },
+  {
+   "check": "B. forwards of 32: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)",
+   "ok": true,
+   "detail": "{\"rows\": 128, \"kl_mean\": 24.6565, \"kl_max\": 36.7446, \"top1_agree\": 0.0, \"max_abs_diff\": 52.3838}"
+  },
+  {
+   "check": "C. every --spec-check run printed its result lines",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "C. SQ-20: fixed engine == unfixed engine (plain-logits fingerprint, speculative ids, draft counts)",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "C. SQ-15: fixed engine == unfixed engine (plain-logits fingerprint, speculative ids, draft counts)",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "C. fixed engine: UQ8P and UQ8 give the same fingerprints and draft counts",
+   "ok": true,
+   "detail": ""
+  },
+  {
+   "check": "C. a drafter ran (some tokens were drafted)",
+   "ok": true,
+   "detail": "385 tokens drafted over 7 runs"
+  }
+ ],
+ "packs": {
+  "SQ-20": {
+   "path": "Inkling-2-Mini-SQ-20.strata",
+   "bytes": 19346685952,
+   "header_sha256": "4ce820b4e322beb217368ab8869076218eb29f43ea277a5bdbe3a3fb2d36b125",
+   "build": "SQ-20",
+   "hidden": 2304,
+   "section1_sha256": "d0997446e4738297a055d8d8c06346ac4bf9fc4fe28c71a30794041cdec1a6b8"
+  },
+  "UQ8": {
+   "path": "packs/Inkling-2-Mini-SQ-20-UQ8.strata",
+   "bytes": 18882101248,
+   "header_sha256": "fa876d9e3ad32287fa390b9f90d7bafca54f03f2191e01a4e8f32196e6ead80a",
+   "build": "SQ-20-UQ8",
+   "hidden": 2304,
+   "section1_sha256": "1a071291df97f00916b46f366e8f3533fd8c01526253310d3e86eb8e08500f6c"
+  },
+  "UQ8P": {
+   "path": "packs/Inkling-2-Mini-SQ-20-UQ8P.strata",
+   "bytes": 18884329472,
+   "header_sha256": "bb451686523cec5a87e270f2bcae71cc76f164b61729abd743718a9d1330dd0d",
+   "build": "SQ-20-UQ8P",
+   "hidden": 2304,
+   "section1_sha256": "1888b488dce6da5ad7cad95142a6cb34a791559d13501041f3c385871b9e3407"
+  },
+  "SQ-15": {
+   "path": "Inkling-2-Mini-SQ-15.strata",
+   "bytes": 14348316672,
+   "header_sha256": "72cb37183a54fc724dac88f584aac4a026ddd5ffa9f37ad7a402c546ffdae7db",
+   "build": "SQ-15",
+   "hidden": 2304,
+   "section1_sha256": "4de431931ce7f86e60d0ba45740d3dae31a8d523bd9f856eb7b9816454c349c1"
+  }
+ },
+ "spec_check": {
+  "unfixed SQ-20": {
+   "exit": 0,
+   "plain_fingerprint": "e6e145c1cb9f7a35",
+   "speculative_ids": "0f882ef0ad72bbe8",
+   "tokens": "identical",
+   "steps": 24,
+   "fused": 24,
+   "drafted": 58,
+   "emitted": 47
+  },
+  "fixed SQ-20": {
+   "exit": 0,
+   "plain_fingerprint": "e6e145c1cb9f7a35",
+   "speculative_ids": "0f882ef0ad72bbe8",
+   "tokens": "identical",
+   "steps": 24,
+   "fused": 24,
+   "drafted": 58,
+   "emitted": 47
+  },
+  "unfixed SQ-15": {
+   "exit": 0,
+   "plain_fingerprint": "6c4c86349c00868f",
+   "speculative_ids": "b44e7f40a9d1c4cd",
+   "tokens": "identical",
+   "steps": 15,
+   "fused": 14,
+   "drafted": 45,
+   "emitted": 46
+  },
+  "fixed SQ-15": {
+   "exit": 0,
+   "plain_fingerprint": "6c4c86349c00868f",
+   "speculative_ids": "b44e7f40a9d1c4cd",
+   "tokens": "identical",
+   "steps": 15,
+   "fused": 14,
+   "drafted": 45,
+   "emitted": 46
+  },
+  "fixed UQ8": {
+   "exit": 0,
+   "plain_fingerprint": "1eeafcd6ed30e570",
+   "speculative_ids": "0f882ef0ad72bbe8",
+   "tokens": "identical",
+   "steps": 24,
+   "fused": 24,
+   "drafted": 58,
+   "emitted": 47
+  },
+  "fixed UQ8P": {
+   "exit": 0,
+   "plain_fingerprint": "1eeafcd6ed30e570",
+   "speculative_ids": "0f882ef0ad72bbe8",
+   "tokens": "identical",
+   "steps": 24,
+   "fused": 24,
+   "drafted": 58,
+   "emitted": 47
+  },
+  "unfixed UQ8": {
+   "exit": 0,
+   "plain_fingerprint": "1eeafcd6ed30e570",
+   "speculative_ids": "0f882ef0ad72bbe8",
+   "tokens": "identical",
+   "steps": 39,
+   "fused": 39,
+   "drafted": 63,
+   "emitted": 47
+  }
+ },
+ "drafter_env": "dspark",
+ "verdict": "PASS"
+}

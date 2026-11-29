@@ -1,0 +1,38 @@
+unfixed         build-unfixed/strata-inkling (sha256 46075837e764)
+fixed           build-fixed/strata-inkling (sha256 124c284896a3)
+oracle_unfixed  build-oracle-unfixed/strata-inkling (sha256 fba43d46265b)
+oracle_fixed    build-oracle-fixed/strata-inkling (sha256 c4f7247dbf5a)
+ok   A. oracle, unfixed engine, SQ-20: unembed rows addressed correctly  [0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)]
+ok   A. oracle, unfixed engine, UQ8: unembed rows addressed correctly  [0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)]
+ok   A. oracle, unfixed engine, UQ8P: wrong rows (this is the bug)  [13 of 24 comparisons fail; one-hot logits equal to the stored weight: 1721 of 200058 (first input), 1717 of 200058 (last input)]
+ok   A. oracle, fixed engine, SQ-20: unembed rows addressed correctly  [0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)]
+ok   A. oracle, fixed engine, UQ8: unembed rows addressed correctly  [0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)]
+ok   A. oracle, fixed engine, UQ8P: unembed rows addressed correctly  [0 of 24 comparisons fail; one-hot logits equal to the stored weight: 200058 of 200058 (first input), 200058 of 200058 (last input)]
+ok   B. forwards of 1: SQ-20, fixed engine == unfixed engine, byte for byte  [sha256 5e8dc054b850b161]
+ok   B. forwards of 1: SQ-15, fixed engine == unfixed engine, byte for byte  [sha256 b44577fb515b152c]
+ok   B. forwards of 1: UQ8, fixed engine == unfixed engine, byte for byte  [sha256 7fb329f1da8b6988]
+ok   B. forwards of 1: fixed engine, UQ8P == UQ8, byte for byte  [sha256 7fb329f1da8b6988]
+ok   B. forwards of 1: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)  [{"rows": 128, "kl_mean": 24.6566, "kl_max": 37.3713, "top1_agree": 0.0, "max_abs_diff": 52.3725}]
+ok   B. forwards of 4: SQ-20, fixed engine == unfixed engine, byte for byte  [sha256 4c6bcc369955cb26]
+ok   B. forwards of 4: SQ-15, fixed engine == unfixed engine, byte for byte  [sha256 181f3bb3c5e95b84]
+ok   B. forwards of 4: UQ8, fixed engine == unfixed engine, byte for byte  [sha256 997f6945c8249eae]
+ok   B. forwards of 4: fixed engine, UQ8P == UQ8, byte for byte  [sha256 997f6945c8249eae]
+ok   B. forwards of 4: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)  [{"rows": 128, "kl_mean": 24.6662, "kl_max": 37.1939, "top1_agree": 0.0, "max_abs_diff": 52.3735}]
+ok   B. forwards of 32: SQ-20, fixed engine == unfixed engine, byte for byte  [sha256 f4a331e8ec2797ac]
+ok   B. forwards of 32: SQ-15, fixed engine == unfixed engine, byte for byte  [sha256 d1d43bc3fca5e33d]
+ok   B. forwards of 32: UQ8, fixed engine == unfixed engine, byte for byte  [sha256 972903c5c59f0af0]
+ok   B. forwards of 32: fixed engine, UQ8P == UQ8, byte for byte  [sha256 972903c5c59f0af0]
+ok   B. forwards of 32: unfixed engine, UQ8P is far from UQ8 (the bug in the logits)  [{"rows": 128, "kl_mean": 24.6565, "kl_max": 36.7446, "top1_agree": 0.0, "max_abs_diff": 52.3838}]
+     spec-check unfixed  SQ-20  {'exit': 0, 'plain_fingerprint': 'e6e145c1cb9f7a35', 'speculative_ids': '0f882ef0ad72bbe8', 'tokens': 'identical', 'steps': 24, 'fused': 24, 'drafted': 58, 'emitted': 47}
+     spec-check fixed    SQ-20  {'exit': 0, 'plain_fingerprint': 'e6e145c1cb9f7a35', 'speculative_ids': '0f882ef0ad72bbe8', 'tokens': 'identical', 'steps': 24, 'fused': 24, 'drafted': 58, 'emitted': 47}
+     spec-check unfixed  SQ-15  {'exit': 0, 'plain_fingerprint': '6c4c86349c00868f', 'speculative_ids': 'b44e7f40a9d1c4cd', 'tokens': 'identical', 'steps': 15, 'fused': 14, 'drafted': 45, 'emitted': 46}
+     spec-check fixed    SQ-15  {'exit': 0, 'plain_fingerprint': '6c4c86349c00868f', 'speculative_ids': 'b44e7f40a9d1c4cd', 'tokens': 'identical', 'steps': 15, 'fused': 14, 'drafted': 45, 'emitted': 46}
+     spec-check fixed    UQ8    {'exit': 0, 'plain_fingerprint': '1eeafcd6ed30e570', 'speculative_ids': '0f882ef0ad72bbe8', 'tokens': 'identical', 'steps': 24, 'fused': 24, 'drafted': 58, 'emitted': 47}
+     spec-check fixed    UQ8P   {'exit': 0, 'plain_fingerprint': '1eeafcd6ed30e570', 'speculative_ids': '0f882ef0ad72bbe8', 'tokens': 'identical', 'steps': 24, 'fused': 24, 'drafted': 58, 'emitted': 47}
+     spec-check unfixed  UQ8    {'exit': 0, 'plain_fingerprint': '1eeafcd6ed30e570', 'speculative_ids': '0f882ef0ad72bbe8', 'tokens': 'identical', 'steps': 39, 'fused': 39, 'drafted': 63, 'emitted': 47}
+ok   C. every --spec-check run printed its result lines
+ok   C. SQ-20: fixed engine == unfixed engine (plain-logits fingerprint, speculative ids, draft counts)
+ok   C. SQ-15: fixed engine == unfixed engine (plain-logits fingerprint, speculative ids, draft counts)
+ok   C. fixed engine: UQ8P and UQ8 give the same fingerprints and draft counts
+ok   C. a drafter ran (some tokens were drafted)  [385 tokens drafted over 7 runs]
+q8row fix check: PASS (26 of 26 expectations held); report result/report.json

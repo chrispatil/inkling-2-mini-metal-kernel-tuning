@@ -1,0 +1,6 @@
+wrote packs/Inkling-2-Mini-SQ-20-UQ8P.strata (18884329472 bytes, 201024 unembed rows stored, section 1 sha256 1888b488dce6da5ad7cad95142a6cb34a791559d13501041f3c385871b9e3407) in 13 s
+wrote packs/Inkling-2-Mini-SQ-20-UQ8.strata (18882101248 bytes, 200058 unembed rows stored, section 1 sha256 1a071291df97f00916b46f366e8f3533fd8c01526253310d3e86eb8e08500f6c) in 12 s
+packs/Inkling-2-Mini-SQ-20-UQ8P.strata: build SQ-20-UQ8P, 201024 unembed rows stored, 699 other tensors byte-identical to the source, section 1 sha256 1888b488dce6da5ad7cad95142a6cb34a791559d13501041f3c385871b9e3407
+verify: ok
+packs/Inkling-2-Mini-SQ-20-UQ8.strata: build SQ-20-UQ8, 200058 unembed rows stored, 699 other tensors byte-identical to the source, section 1 sha256 1a071291df97f00916b46f366e8f3533fd8c01526253310d3e86eb8e08500f6c
+verify: ok

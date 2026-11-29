@@ -1,0 +1,195 @@
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index a3aff41..84a655e 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -473,6 +473,7 @@ kernel void ink_linear_q8row_mv1(
+     constant int& N       [[buffer(3)]],
+     constant int& K       [[buffer(4)]],
+     constant int& M       [[buffer(5)]],
++    constant int& Ns      [[buffer(6)]],   // rows the tensor stores (its scale plane); N <= Ns rows are computed
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+     (void)M;
+@@ -483,7 +484,7 @@ kernel void ink_linear_q8row_mv1(
+     device const float* scales = (device const float*)W;
+     const float sc0 = scales[row0], sc1 = h1 ? scales[row0 + 1] : 0.0f;
+     const float sc2 = h2 ? scales[row0 + 2] : 0.0f, sc3 = h3 ? scales[row0 + 3] : 0.0f;
+-    device const uchar* qbase = W + (size_t)N * 4;
++    device const uchar* qbase = W + (size_t)Ns * 4;
+     device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
+     device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
+     device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
+@@ -513,6 +514,7 @@ kernel void ink_linear_q8row_mm8(
+     constant int& N       [[buffer(3)]],
+     constant int& K       [[buffer(4)]],
+     constant int& M       [[buffer(5)]],
++    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]],
+     uint sg   [[simdgroup_index_in_threadgroup]],
+@@ -522,7 +524,7 @@ kernel void ink_linear_q8row_mm8(
+     const int n0 = int(tg) * 64;
+     if (n0 >= N) return;
+     device const float* scales = (device const float*)W;
+-    device const char* qw = (device const char*)(W + (size_t)N * 4);
++    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
+     simdgroup_float8x8 acc = make_filled_simdgroup_matrix<float, 8, 8>(0.0f);
+     for (int k0 = 0; k0 < K; k0 += 32) {
+         const int ar = int(tid >> 5), ac = int(tid & 31u);
+@@ -560,6 +562,7 @@ kernel void ink_unembed_argmax_q8row(
+     device int* part_i    [[buffer(3)]],
+     constant int& N       [[buffer(4)]],
+     constant int& K       [[buffer(5)]],
++    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+     threadgroup float sh_v[8];
+@@ -570,7 +573,7 @@ kernel void ink_unembed_argmax_q8row(
+     if (row0 < N) {
+         const bool h1 = (row0 + 1) < N, h2 = (row0 + 2) < N, h3 = (row0 + 3) < N;
+         device const float* scales = (device const float*)W;
+-        device const uchar* qbase = W + (size_t)N * 4;
++        device const uchar* qbase = W + (size_t)Ns * 4;
+         device const char4* q0p = (device const char4*)(qbase + (size_t)row0 * K);
+         device const char4* q1p = (device const char4*)(qbase + (size_t)(row0 + (h1 ? 1 : 0)) * K);
+         device const char4* q2p = (device const char4*)(qbase + (size_t)(row0 + (h2 ? 2 : 0)) * K);
+@@ -798,6 +801,7 @@ kernel void ink_unembed_argmax_m_q8row(
+     constant int& K       [[buffer(5)]],
+     constant int& M       [[buffer(6)]],
+     constant int& nparts  [[buffer(7)]],
++    constant int& Ns      [[buffer(8)]],   // stored rows (see ink_linear_q8row_mv1)
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+     threadgroup float sh_v[8 * 8];
+@@ -808,7 +812,7 @@ kernel void ink_unembed_argmax_m_q8row(
+     device const float* scales = (device const float*)W;
+     const float sc0 = h0 ? scales[row0] : 0.0f;
+     const float sc1 = h1 ? scales[row0 + 1] : 0.0f;
+-    device const uchar* qbase = W + (size_t)N * 4;
++    device const uchar* qbase = W + (size_t)Ns * 4;
+     device const char4* q0p = (device const char4*)(qbase + (size_t)(h0 ? row0 : 0) * K);
+     device const char4* q1p = (device const char4*)(qbase + (size_t)(h1 ? (row0 + 1) : 0) * K);
+     const int K4 = K >> 2;
+@@ -959,6 +963,7 @@ kernel void ink_linear_q8row_mv(
+     constant int& N       [[buffer(3)]],
+     constant int& K       [[buffer(4)]],
+     constant int& M       [[buffer(5)]],
++    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+     const uint sg = tid >> 5, lane = tid & 31;
+@@ -968,8 +973,8 @@ kernel void ink_linear_q8row_mv(
+     device const float* scales = (device const float*)W;
+     const float sc0 = scales[row0];
+     const float sc1 = has1 ? scales[row0 + 1] : 0.0f;
+-    device const char4* q0p = (device const char4*)(W + (size_t)N * 4 + (size_t)row0 * K);
+-    device const char4* q1p = (device const char4*)(W + (size_t)N * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
++    device const char4* q0p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)row0 * K);
++    device const char4* q1p = (device const char4*)(W + (size_t)Ns * 4 + (size_t)(row0 + (has1 ? 1 : 0)) * K);
+     const int K4 = K >> 2;
+ 
+     if (M == 1) {
+@@ -1042,6 +1047,7 @@ kernel void ink_linear_q8row_mm(
+     constant int& N       [[buffer(3)]],
+     constant int& K       [[buffer(4)]],
+     constant int& M       [[buffer(5)]],
++    constant int& Ns      [[buffer(6)]],   // stored rows (see ink_linear_q8row_mv1)
+     uint2 tgp [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]],
+     uint sg   [[simdgroup_index_in_threadgroup]],
+@@ -1051,7 +1057,7 @@ kernel void ink_linear_q8row_mm(
+     const int m0 = int(tgp.y) * 32, n0 = int(tgp.x) * 64;
+     if (m0 >= M || n0 >= N) return;
+     device const float* scales = (device const float*)W;
+-    device const char* qw = (device const char*)(W + (size_t)N * 4);
++    device const char* qw = (device const char*)(W + (size_t)Ns * 4);
+     const int sgm = int(sg >> 2), sgn = int(sg & 3u);
+     simdgroup_float8x8 acc[2][2];
+     for (int i = 0; i < 2; ++i)
+diff --git a/engine/src/inkling2/metal/ink_metal_dflash2.h b/engine/src/inkling2/metal/ink_metal_dflash2.h
+index c907f22..f0c88e0 100644
+--- a/engine/src/inkling2/metal/ink_metal_dflash2.h
++++ b/engine/src/inkling2/metal/ink_metal_dflash2.h
+@@ -314,7 +314,7 @@ struct InkMetalDFlash2 {
+                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
+                           mtl::Arg::V(V), mtl::Arg::V(kHidden)};
+             } else if (ui.fmt == FMT_Q8ROW) {
+-                const int Vp = m.man.c.vocab_padded;
++                const int Vp = (int)ui.rows();   // the scales of the rows the tensor STORES precede the int8 plane
+                 d.p = &p_copy_q8_unemb;
+                 d.args = {mtl::Arg::B(m.sec1_buf, ui.off), mtl::Arg::B(unemb_q), mtl::Arg::B(unemb_s),
+                           mtl::Arg::V(V), mtl::Arg::V(Vp), mtl::Arg::V(kHidden)};
+diff --git a/engine/src/inkling2/metal/ink_metal_dflash2.metal b/engine/src/inkling2/metal/ink_metal_dflash2.metal
+index 2697df9..b82f0cf 100644
+--- a/engine/src/inkling2/metal/ink_metal_dflash2.metal
++++ b/engine/src/inkling2/metal/ink_metal_dflash2.metal
+@@ -77,7 +77,8 @@ kernel void df2_bf16_to_q8row(
+     }
+ }
+ 
+-// Quantize target unembed_w (Q8_ROW layout [V_pad floats][V_pad * 2304 chars]) -> split dst_q/dst_sc for V rows
++// Quantize target unembed_w (Q8_ROW layout [V_pad floats][V_pad * 2304 chars]) -> split dst_q/dst_sc for V rows.
++// V_pad is the row count the tensor stores (the manifest's), which need not be the config's padded vocabulary.
+ kernel void df2_copy_q8row_unembed(
+     device const uchar* W [[buffer(0)]],
+     device char* dst_q    [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_dspark.metal b/engine/src/inkling2/metal/ink_metal_dspark.metal
+index 68e7b35..a0fb497 100644
+--- a/engine/src/inkling2/metal/ink_metal_dspark.metal
++++ b/engine/src/inkling2/metal/ink_metal_dspark.metal
+@@ -695,7 +695,7 @@ kernel void dspark_build_meff_q8(
+     device float* meff_sc       [[buffer(2)]],  // [V]
+     device char* meff_q         [[buffer(3)]],  // [V, 256]
+     constant int& V             [[buffer(4)]],
+-    constant int& V_padded      [[buffer(5)]],
++    constant int& V_padded      [[buffer(5)]],  // rows the unembed tensor stores (a Q8_ROW unembed has that many scales before its int8 plane)
+     constant int& unemb_fmt     [[buffer(6)]],
+     uint tg   [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 906bf01..6624dff 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -732,7 +732,7 @@ struct InkMetalRunner {
+                 dm.tg[0] = 256;
+                 dm.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(w_hout_t),
+                            mtl::Arg::B(bd_meff_sc), mtl::Arg::B(bd_meff_q),
+-                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V(c.vocab_padded), mtl::Arg::V(ufmt)};
++                           mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V((int)uti.rows()), mtl::Arg::V(ufmt)};   // stored rows of a Q8_ROW unembed
+                 std::vector<mtl::Dispatch> one; one.push_back(std::move(dm));
+                 cx->run_graph(one);
+                 use_dspark_meff = true;
+@@ -1205,6 +1205,9 @@ struct InkMetalRunner {
+             exit(2);
+         }
+         d.args = {w_arg, x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
++        // Q8_ROW is [rows float32 scales][rows * K int8]: the int8 plane starts after the scales of every STORED row, and a
++        // caller may ask for fewer rows than are stored (the unembed: 200,058 of 201,024).
++        if (ti.fmt == FMT_Q8ROW) d.args.push_back(mtl::Arg::V((int)ti.rows()));
+         ds.push_back(std::move(d));
+     }
+ 
+@@ -2648,6 +2651,7 @@ struct InkMetalRunner {
+                     du.args = {mod->tw("model.llm.unembed.weight"), h_arg,
+                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
+                                mtl::Arg::V(V), mtl::Arg::V(D)};
++                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
+                     ds.push_back(std::move(du));
+                     mtl::Dispatch dr;
+                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
+@@ -2752,6 +2756,7 @@ struct InkMetalRunner {
+                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
+                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
+                                mtl::Arg::V(V), mtl::Arg::V(D)};
++                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
+                     ds.push_back(std::move(du));
+                     mtl::Dispatch dr;
+                     dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
+@@ -2768,6 +2773,7 @@ struct InkMetalRunner {
+                     du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(h_src),
+                                mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
+                                mtl::Arg::V(V), mtl::Arg::V(D), mtl::Arg::V(n_lg), mtl::Arg::V(nparts)};
++                    if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // stored rows, see push_linear
+                     ds.push_back(std::move(du));
+                     mtl::Dispatch dr;
+                     dr.p = &p_argmax_part_m; dr.grid[0] = (uint32_t)n_lg; dr.tg[0] = 256;

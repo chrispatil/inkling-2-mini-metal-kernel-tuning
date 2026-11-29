@@ -1,0 +1,114 @@
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 6624dff..5d05a08 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1044,6 +1044,109 @@ struct InkMetalRunner {
+                 m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
+                 kv_bytes_tot / (1024.0 * 1024.0), sc_bytes_tot / (1024.0 * 1024.0),
+                 cx->allocated() / (1024.0 * 1024.0 * 1024.0));
++        return head_oracle(err);
++    }
++
++    // ---- Unembed check on known hidden vectors (debug only, off unless INK_HEAD_ORACLE=<in>,<out>; validation build for the Q8_ROW stored-rows fix; not part of the change) ----
++    // <in>: float32 [n][D], 1 <= n <= 16. The unembed runs on them through the dispatches the step code uses (the same calls, copied
++    // from "7. Unembed"): one row at a time with full logits, the first min(n, 4) rows in one call, all n rows in one call, the
++    // fused argmax of one row, and the fused argmax of min(n, 4) rows. No softcap. <out>: "INKHEAD1\0", int32 V, D, n, n4, format,
++    // then float32 one[n][V], multi4[n4][V], all[n][V], int32 argmax_one[n], argmax_m[n4]. The values are compared on the host
++    // (make_q8row_unembed_pack.py oracle-check) with the rows of the pack decoded by an independent scalar decoder.
++    bool head_oracle(std::string& err) {
++        const char* ev = std::getenv("INK_HEAD_ORACLE");
++        if (!ev || !*ev) return true;
++        const std::string spec = ev;
++        const size_t comma = spec.find(',');
++        if (comma == std::string::npos) { err = "INK_HEAD_ORACLE must be <in>,<out>"; return false; }
++        const InkCfg& c = mod->man.c;
++        const size_t D = (size_t)c.hidden, V = (size_t)c.vocab_unpadded;
++        FILE* fi = std::fopen(spec.substr(0, comma).c_str(), "rb");
++        if (!fi) { err = "INK_HEAD_ORACLE: cannot read " + spec.substr(0, comma); return false; }
++        std::vector<float> h(16 * D + 1);
++        const size_t got = std::fread(h.data(), 4, h.size(), fi);
++        std::fclose(fi);
++        const int n = (int)(got / D);
++        if (got == 0 || got % D != 0 || n > 16 || n > max_batch) { err = "INK_HEAD_ORACLE: the input must hold 1 to 16 vectors of hidden size"; return false; }
++        const int n4 = std::min(n, 4);
++        const auto& uti = mod->man.get("model.llm.unembed.weight");
++        const bool fused = (uti.fmt == FMT_Q8ROW || uti.fmt == FMT_BF16 || uti.fmt == FMT_S6);
++        FILE* fo = std::fopen(spec.substr(comma + 1).c_str(), "wb");
++        if (!fo) { err = "INK_HEAD_ORACLE: cannot write " + spec.substr(comma + 1); return false; }
++        const int32_t hd[5] = {(int32_t)V, (int32_t)D, n, n4, (int32_t)uti.fmt};
++        std::fwrite("INKHEAD1\0", 1, 8, fo); std::fwrite(hd, 4, 5, fo);
++        std::memcpy(b_h_norm.ptr, h.data(), (size_t)n * D * 4);
++        auto multi = [&](int rows) {     // the step code's choice for `rows` rows of logits
++            std::vector<mtl::Dispatch> ds;
++            if (uti.fmt == FMT_S6 && rows >= 5 && rows <= 16) {
++                for (int m0 = 0; m0 < rows; m0 += 8) {
++                    const int mm = std::min(8, rows - m0);
++                    mtl::Dispatch du;
++                    du.p = &p_lin_sk6_mm8;
++                    du.grid[0] = (uint32_t)((c.vocab_unpadded + 63) / 64);
++                    du.tg[0] = 256;
++                    du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(b_h_norm, (size_t)m0 * D * 4),
++                               mtl::Arg::B(b_logits, (size_t)m0 * c.vocab_unpadded * 4),
++                               mtl::Arg::V(c.vocab_unpadded), mtl::Arg::V((int)D), mtl::Arg::V(mm)};
++                    ds.push_back(std::move(du));
++                }
++            } else {
++                push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(b_h_norm), mtl::Arg::B(b_logits), rows, c.vocab_unpadded);
++            }
++            cx->run_graph(ds);
++            std::fwrite(b_logits.ptr, 4, (size_t)rows * V, fo);
++        };
++        for (int i = 0; i < n; ++i) {    // one row with full logits (logits_last_only_idx)
++            std::vector<mtl::Dispatch> ds;
++            push_trunk_linear(ds, "model.llm.unembed.weight", mtl::Arg::B(b_h_norm, (size_t)i * D * 4), mtl::Arg::B(b_logits), 1, c.vocab_unpadded);
++            cx->run_graph(ds);
++            std::fwrite(b_logits.ptr, 4, V, fo);
++        }
++        multi(n4);
++        multi(n);
++        std::vector<int32_t> am((size_t)n + n4, -1);
++        for (int i = 0; fused && i < n; ++i) {   // fused unembed + argmax of one row
++            const int Vi = c.vocab_unpadded;
++            const int rpt = (uti.fmt == FMT_S6) ? 16 : 32;
++            const int nparts = (Vi + rpt - 1) / rpt;
++            std::vector<mtl::Dispatch> ds;
++            mtl::Dispatch du;
++            du.p = (uti.fmt == FMT_Q8ROW) ? &p_unemb_argmax_q8 : (uti.fmt == FMT_BF16) ? &p_unemb_argmax_bf16 : &p_unemb_argmax_sk6;
++            du.grid[0] = (uint32_t)nparts; du.tg[0] = 256;
++            du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(b_h_norm, (size_t)i * D * 4),
++                       mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx), mtl::Arg::V(Vi), mtl::Arg::V((int)D)};
++            if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // as the step code after the fix
++            ds.push_back(std::move(du));
++            mtl::Dispatch dr;
++            dr.p = &p_argmax_part; dr.grid[0] = 1; dr.tg[0] = 256;
++            dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx), mtl::Arg::B(b_argmax), mtl::Arg::V(nparts)};
++            ds.push_back(std::move(dr));
++            cx->run_graph(ds);
++            am[(size_t)i] = b_argmax.as<int32_t>()[0];
++        }
++        if (fused) {                             // fused unembed + argmax of up to 4 rows
++            const int Vi = c.vocab_unpadded;
++            const int nparts = (Vi + 15) / 16;
++            std::vector<mtl::Dispatch> ds;
++            mtl::Dispatch du;
++            du.p = (uti.fmt == FMT_Q8ROW) ? &p_unemb_argmax_m_q8 : (uti.fmt == FMT_BF16) ? &p_unemb_argmax_m_bf16 : &p_unemb_argmax_m_sk6;
++            du.grid[0] = (uint32_t)nparts; du.tg[0] = 256;
++            du.args = {mod->tw("model.llm.unembed.weight"), mtl::Arg::B(b_h_norm), mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx),
++                       mtl::Arg::V(Vi), mtl::Arg::V((int)D), mtl::Arg::V(n4), mtl::Arg::V(nparts)};
++            if (uti.fmt == FMT_Q8ROW) du.args.push_back(mtl::Arg::V((int)uti.rows()));   // as the step code after the fix
++            ds.push_back(std::move(du));
++            mtl::Dispatch dr;
++            dr.p = &p_argmax_part_m; dr.grid[0] = (uint32_t)n4; dr.tg[0] = 256;
++            dr.args = {mtl::Arg::B(bd_part_val), mtl::Arg::B(bd_part_idx), mtl::Arg::B(b_argmax), mtl::Arg::V(nparts)};
++            ds.push_back(std::move(dr));
++            cx->run_graph(ds);
++            for (int i = 0; i < n4; ++i) am[(size_t)n + i] = b_argmax.as<int32_t>()[i];
++        }
++        std::fwrite(am.data(), 4, am.size(), fo);
++        const bool ok = std::fclose(fo) == 0;
++        std::fprintf(stderr, "[head-oracle] %d vectors through the %s unembed (%zu rows of %lld stored), written to %s\n",
++                     n, fmt_name(uti.fmt), V, (long long)uti.rows(), spec.substr(comma + 1).c_str());
++        if (!ok) { err = "INK_HEAD_ORACLE: write failed"; return false; }
+         return true;
+     }
+ 
