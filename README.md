@@ -378,11 +378,11 @@ Instead, every kernel-speed candidate had to be **deterministic** across two run
 
 ## How to use it
 
-`v1.0.0` ships this README, [CREDITS.md](CREDITS.md), [LICENSE](LICENSE), [docs/](docs/measurement.md), the clean patch series under `patches/strata-0.2.21/` (`apply.sh`, `README.md`, `LICENSE-STRATA`, and patches `0001`–`0039`), and the public [scoreboard](results/scoreboard.tsv) (with [results/README.md](results/README.md)); the Python automation harness will follow in a later release. No forked engine and no model weights are included. (Added after the tag: [tools/strata-q8row-check](tools/strata-q8row-check/README.md), the reproduction kit for the upstream `Q8_ROW` bug report; it is not needed to use the patches.) Recommended serving flags: **`--draft off`** and **single-slot (`parallel` 1)**.
+`v1.0.0` ships this README, [CREDITS.md](CREDITS.md), [LICENSE](LICENSE), [docs/](docs/measurement.md), the clean patch series under `patches/strata-0.2.21/` (`apply.sh`, `README.md`, `LICENSE-STRATA`, and patches `0001`–`0039`), and the public [scoreboard](results/scoreboard.tsv) (with [results/README.md](results/README.md)); the Python automation harness will follow in a later release. No forked engine and no model weights are included. (Added after the tag: [tools/strata-q8row-check](tools/strata-q8row-check/README.md), the reproduction kit for the upstream `Q8_ROW` bug report; it is not needed to use the patches.) Recommended serving flags: **`--draft off`**, and **`parallel` 1** if you are the only user. `parallel` 2 to 4 was checked for correctness and raises total throughput (57 → 93 tok/s summed decode at four simultaneous requests) at the cost of each request's speed (23 tok/s each) and a longer wait for the first token (2 s → 11 s); 8 slots gave no more total than 4.
 
 1. Make sure you have macOS on Apple Silicon, Xcode Command Line Tools (`clang`, Metal), `git`, and `cmake` (`ninja` is used automatically if installed).
 2. Run `patches/strata-0.2.21/apply.sh`. It clones upstream [Strata](https://github.com/Niko1221/Strata) (or uses an existing clean checkout), creates branch `inkling-tuned-0.2.21` at tag `v0.2.21`, applies all 39 clean `0001`–`0039` patches with `git am` (debug/profiling hooks stripped; Strata's MIT notice preserved), and builds `strata-inkling`.
-3. Point your `strata serve` JSON config's `"exe"` field at the built `strata-inkling` binary (the filename must start with `strata-inkling`), keeping `"drafting": "off"` / `--draft off` and `"parallel": 1`. Keep your stock Strata install untouched as fallback.
+3. Point your `strata serve` JSON config's `"exe"` field at the built `strata-inkling` binary (the filename must start with `strata-inkling`), keeping `"drafting": "off"` / `--draft off` and `"parallel": 1` (or 2 to 4 for several simultaneous users; see above). Keep your stock Strata install untouched as fallback.
 
 *(Tip: if you run your own benchmarks on a Mac, pause Spotlight indexing with `sudo mdutil -a -i off` during timing runs, close heavy browser tabs, and remember to turn indexing back on afterward with `sudo mdutil -a -i on`.)*
 
@@ -399,7 +399,7 @@ Instead, every kernel-speed candidate had to be **deterministic** across two run
   --max-context 16384 --draft off
 ```
 
-To serve with `strata serve`, copy your stock serve config and point `"exe"` at the absolute path of `./build-inkling/strata-inkling`, keeping `"drafting": "off"` and `"parallel": 1`.
+To serve with `strata serve`, copy your stock serve config and point `"exe"` at the absolute path of `./build-inkling/strata-inkling`, keeping `"drafting": "off"` and `"parallel": 1` (or 2 to 4 for several simultaneous users).
 
 </details>
 ---
