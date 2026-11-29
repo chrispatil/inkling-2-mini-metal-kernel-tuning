@@ -4,7 +4,7 @@ This page is the full numerical ledger for the **39 release patches**—**36 ker
 
 **Important reading rule:** every candidate patch was timed against the build it was added to (its `base` commit), **not** against stock Strata. Per-patch percentages therefore **do not add up**—each builds on a faster base, and some interact. Total gains against unmodified stock come only from the separate 10-pair stock-versus-head runs below.
 
-**Added 2026-11-29:** results written up since the `v1.0.0` tag—the release build at 32,000 tokens and with several request slots, the tuned kernels on Strata's SQ-15 pack, an experimental 8-bit trunk pack, the oMLX comparison, and our upstream reports—are at the end of this page under [Results added since v1.0.0](#results-added-since-v100). The patch ledger itself is unchanged.
+Measurements that sit outside the patch ledger—the release build at 32,000 tokens and with several request slots, the tuned kernels on Strata's SQ-15 pack, an experimental 8-bit trunk pack, the oMLX comparison, and our upstream reports—are at the end of this page under [Beyond the release loop](#results-added-since-v100).
 
 ---
 
@@ -122,9 +122,11 @@ The full 122-candidate public scoreboard lives in [results/scoreboard.tsv](../re
 
 ---
 
-## Results added since v1.0.0
+<a id="results-added-since-v100"></a>
 
-Everything in this section was added to this page after the release tag (2026-11-28). The measurements were made between 2026-11-27 and 2026-11-29 on the same M3 Max 64 GB, and each subsection gives its own date; the oMLX comparison and our validation of upstream's ring-fix PR were made on 2026-11-27, before the tag. DSpark is off unless a row says otherwise (the upstream `Q8_ROW` fix check deliberately turns it on for one step). None of this changes the patch series. These are separate one-off measurements, each with its own conditions; several ran on a Mac that was in normal use, and each subsection says so.
+## Beyond the release loop: long context, request slots, SQ-15, the 8-bit trunk, oMLX, and upstream reports
+
+The measurements in this section were made between 2026-11-27 and 2026-11-29 on the same M3 Max 64 GB, and each subsection gives its own date. DSpark is off unless a row says otherwise (the upstream `Q8_ROW` fix check deliberately turns it on for one step). None of this changes the patch series. These are separate one-off measurements, each with its own conditions; several ran on a Mac that was in normal use, and each subsection says so.
 
 ### Release build at long context (20,000 and 32,000 tokens)
 
@@ -273,7 +275,7 @@ Checker verdict: PASS. No truncated responses and no unanswered GPQA item in eit
 
 ### oMLX 0.8.2 through each server's API
 
-Measured 2026-11-27 (before the release tag) on the same Mac: oMLX 0.8.2 (MLX, with its own Inkling 2 model code) against Strata stock and our tuned build, each through its own OpenAI-compatible HTTP API, one server at a time. **The tuned build here is not the tagged binary:** it is an earlier build of the 39 patches (internal build id `642c02ca5`) in which patch 39 still used a 2,048-row ring instead of the tagged 1,536-row one. The two rings gave byte-identical logit dumps in separate checks, but the tagged binary itself was not timed against oMLX. Same streamed chat request on every server within a comparison (a short and a roughly 10,000-token prompt: 49 and 10,071 tokens in the main rows, one or two tokens more in the later sessions because of a different nonce line; 256 generated tokens, no prefix reuse, `reasoning effort low`), 3 blocks per server in rotated order, 3 requests per cell per block; mean of block means ± SE across blocks. oMLX's drafter (MTP) is on by default for this model and was turned off for the main rows.
+Measured 2026-11-27 on the same Mac: oMLX 0.8.2 (MLX, with its own Inkling 2 model code) against Strata stock and our tuned build, each through its own OpenAI-compatible HTTP API, one server at a time. **The tuned build here is not the released binary:** it is an earlier build of the 39 patches (internal build id `642c02ca5`) in which patch 39 still used a 2,048-row ring instead of the released 1,536-row one. The two rings gave byte-identical logit dumps in separate checks, but the released binary itself was not timed against oMLX. Same streamed chat request on every server within a comparison (a short and a roughly 10,000-token prompt: 49 and 10,071 tokens in the main rows, one or two tokens more in the later sessions because of a different nonce line; 256 generated tokens, no prefix reuse, `reasoning effort low`), 3 blocks per server in rotated order, 3 requests per cell per block; mean of block means ± SE across blocks. oMLX's drafter (MTP) is on by default for this model and was turned off for the main rows.
 
 | Measure (temperature 1.0) | Strata stock | Strata tuned (earlier 39-patch build) | oMLX, original checkpoint | oMLX, its own `oQ4e` checkpoint |
 |---|---:|---:|---:|---:|
@@ -293,5 +295,5 @@ The `oQ4e` column was measured in a later session the same day, alternating with
 ### Upstream reports
 
 - **`Q8_ROW` unembed offset (latent):** draft PR [`#7505`](https://github.com/Niko1221/Strata/pull/7505) against Strata `main` (opened 2026-11-29), with the reproduction kit, the fix as a patch, and our run's full output in [tools/strata-q8row-check](../tools/strata-q8row-check/README.md). On `main` at `8db8753d5`, 26 of 26 expectations of the kit's check held, including a step that turns DSpark on. Earlier runs with our internal scripts passed on `main` (where no drafter loaded, so that run says nothing about DSpark) and on `v0.2.21`. None of this is a DSpark quality test of the release or of the 8-bit pack. Not run: the DFlash 2 path (needs an M5 Max) and every non-Metal backend.
-- **Local-attention ring overwrite (patch 39):** upstream issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) and fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) by Grasseed are both still open as of 2026-11-29. Our validation (2026-11-27, before the tag) covered the engine part of the PR's original revision `b2496f1d3`, applied to the `v0.2.21` sources, and is in [this comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594). The PR has since gained a commit that hoists the ring index out of the attention loops, as our patch 39 does, and a merge of upstream `main`; we have not tested those later revisions.
+- **Local-attention ring overwrite (patch 39):** upstream issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) and fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) by Grasseed are both still open as of 2026-11-29. Our validation (2026-11-27) covered the engine part of the PR's original revision `b2496f1d3`, applied to the `v0.2.21` sources, and is in [this comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594). The PR has since gained a commit that hoists the ring index out of the attention loops, as our patch 39 does, and a merge of upstream `main`; we have not tested those later revisions.
 - The kernel-speed patches themselves have not been proposed upstream yet (as of 2026-11-29).
