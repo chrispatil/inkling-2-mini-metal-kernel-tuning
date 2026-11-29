@@ -6,6 +6,16 @@ Inkling 2 Mini has 26 billion parameters total (~5.4 billion active per token, o
 
 The release patch series contains **39 patches**: **36 kernel-speed patches** kept across 31 batches (133 candidate runs) plus **3 correctness and portability fixes** kept by decision after edge-case code reviews (`fable-023` nil-encoder checks, `neon-056` thread-limit guard, and patch 39, `metal: size the local K/V ring for window plus chunk (fix overwrite)`, which fixes a stock Strata Metal ring-overwrite bug we uncovered during review). On the 36 kernel patches, single-stream decode rose from **40.80 to 55.40 tokens per second (+35.79 %)** at short context, **38.13 to 51.32 tok/s (+34.59 %)** at 10,000-token context, and 10k prefill (reading the prompt in one batch) rose from **800.2 to 923.9 tok/s (+15.46 %)**, passing four paired GPQA/IFEval quality checkpoints. Patch 39 (the stock ring fix) has no measurable speed cost on a quiet Mac, adds 80 MiB of KV cache per slot, and intentionally changes prefill outputs past 1,024 tokens to eliminate future-token leakage. The kernel loop is now resting.
 
+> **Since v1.0.0 (note added 2026-11-29).** The 39 patches and the release tag are unchanged. What is new are measurements made after the tag (2026-11-27 to 2026-11-29), on the same M3 Max:
+>
+> - **Long prompts and several request slots**, which the automated gate never exercised, were checked by hand: the release build stays correct on a 32,000-token prompt and with 2 and 4 request slots, and through `strata serve` it beats stock with one request (**+32 %** decode) and with four at once (**+17 %** summed decode)—measured on a Mac that was not quiet. See [Checked after the release](#checked-after-the-release-long-prompts-several-request-slots-and-the-sq-15-pack).
+> - **Strata's smaller SQ-15 pack:** the tuned kernels are faster there too (**+24.7 %** short decode, **+11.7 %** prefill against stock kernels). Same section.
+> - **An experimental 8-bit trunk pack (`SQ-20-T8-U6`):** re-encoding SQ-20's attention matrices and unembed in fewer bits—a change to the weight pack only, no engine change—adds **+29 %** decode on top of the tuned build and passed our likelihood and quality checks. No weights are shipped. See [An 8-bit trunk pack](#an-8-bit-trunk-pack-sq-20-t8-u6-more-decode-speed-from-fewer-weight-bytes).
+> - **Upstream:** a second latent Strata Metal bug we ran into (a `Q8_ROW` unembed read at the wrong offset; no released pack is affected) is reported as [draft PR #7505](https://github.com/Niko1221/Strata/pull/7505), with a reproduction kit in [tools/strata-q8row-check](tools/strata-q8row-check/README.md). The ring fix is still open upstream (issue `#7024`, PR `#7098`). See [A second latent Strata Metal bug](#a-second-latent-strata-metal-bug-q8_row-unembed-offset-reported-upstream).
+> - **oMLX comparison:** now written up in [docs/results.md](docs/results.md#omlx-082-through-each-servers-api).
+>
+> This patch series still targets Strata `v0.2.21`. Upstream has since released `v0.2.23`; the patches have not been rebased onto it.
+
 ---
 
 ## Headline results and compatibility
@@ -230,7 +240,7 @@ After resting the loop at 36 keeps, we ran a 2×2 test (2026-11-27) comparing st
 
 ## A stock Strata Metal bug we found and fixed (the 1,024-token ring overwrite)
 
-While reviewing the later 25 patches for edge cases, we uncovered a pre-existing bug in **unmodified stock Strata v0.2.21** on Metal (inherited unchanged by our tuned build) and fixed it as patch 39 (`metal: size the local K/V ring for window plus chunk (fix overwrite)`). Upstream tracks this bug as issue `#7024` with fix PR `#7098` (by Grasseed); we validated `#7098` and posted our measurements there, including the hoisted-index alternative shipped in our patch 39.
+While reviewing the later 25 patches for edge cases, we uncovered a pre-existing bug in **unmodified stock Strata v0.2.21** on Metal (inherited unchanged by our tuned build) and fixed it as patch 39 (`metal: size the local K/V ring for window plus chunk (fix overwrite)`). Upstream tracks this bug as issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) with fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) (by Grasseed); we validated `#7098` and posted our measurements there ([our comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594)), including the hoisted-index alternative shipped in our patch 39. As of 2026-11-29 both the issue and the PR are still open (not merged); after our comment the PR's author pushed a follow-up commit that hoists the ring index too.
 
 **What it is:** Inkling 2 Mini's 40 local (sliding-window) attention visits each keep a 1,024-row **ring buffer** (a circular cache that wraps indices with `pos & 1023`). During multi-row prefill, Strata writes the keys and values for all *M* rows of a chunk into the ring *before* running attention. Once a prompt passes token 1,024, earlier rows in a chunk look up their oldest keys and instead read keys that *later* rows of the same chunk just overwrote—meaning earlier tokens literally saw future tokens. Upstream Strata had already fixed this exact bug (`#6878`, commit `64c224f3c`) for AMD HIP, but not for Metal.
 
@@ -243,7 +253,7 @@ While reviewing the later 25 patches for edge cases, we uncovered a pre-existing
 - **Speed:** **no measurable cost**—a quiet 10-pair + 1 warm-up measurement against the 38-patch build without the fix measured short decode **−0.08 ± 0.05 %**, 10k decode **−0.48 ± 0.37 %** (noisy), and 10k prefill **−0.05 ± 0.04 %**.
 - **Output change:** prefill outputs for prompts longer than **1,024 tokens** intentionally change relative to unfixed stock (removing the future-token leak); rows 0–1,023 and one-token decode stay byte-identical.
 
-**Caveats:** We have not measured how much the stock ring bug affected real-world answer quality (our 50-item GPQA and 100-prompt IFEval slices use prompts shorter than 1,024 tokens). The 10k decode arm of the quiet 10-pair ring-fix speed check had moderate noise (−0.48 ± 0.37 %). Controlled validation ran up to 4,352 tokens on one prompt at a single slot (prompts beyond 4,352 tokens and multi-slot batches with the fix were not separately ring-tested, though a 20,792-token Prime Agent tool-using session ran cleanly end to end).
+**Caveats:** We have not measured how much the stock ring bug affected real-world answer quality (our 50-item GPQA and 100-prompt IFEval slices use prompts shorter than 1,024 tokens). The 10k decode arm of the quiet 10-pair ring-fix speed check had moderate noise (−0.48 ± 0.37 %). The controlled validation for the release ran up to 4,352 tokens on one prompt at a single slot. After the release (2026-11-28) we extended it: the fixed build passes upstream's `--ring-check` and a chunked-versus-one-token comparison on a 32,000-token prompt, and prompts running side by side in 2 and 4 request slots do not disturb each other's ring (details in [Checked after the release](#checked-after-the-release-long-prompts-several-request-slots-and-the-sq-15-pack)). Still not tested: a 20,000+ token prompt inside a multi-slot batch (though a 20,792-token Prime Agent tool-using session ran cleanly end to end at one slot).
 
 <details>
 <summary>Confirming numbers from upstream --ring-check and chunked prefill dumps (stock vs fixed)</summary>
@@ -266,6 +276,87 @@ While reviewing the later 25 patches for edge cases, we uncovered a pre-existing
 
 ---
 
+## Checked after the release: long prompts, several request slots, and the SQ-15 pack
+
+Our automated gate only ever ran one request at a time, on prompts up to about 10,000 tokens, with the SQ-20 pack. On 2026-11-28 we checked the 39-patch release build by hand in three places the gate never went. These were one-off checks, not new gates. The Mac was in normal use while they ran (Spotlight indexing was on, and Messages and a 14 GB download were running the whole time), so the speed numbers may sit a few percent below a quiet run.
+
+**A 32,000-token prompt stays correct.** Upstream's own `--ring-check` says `ok` at 20,000 and at 32,000 tokens (rows past token 1,024: KL median `1.6e-4` and `5.6e-4`, top-1 agreement 98.5 % and 98.3 %). We also compared normal prefill in 512-token chunks with one-token-at-a-time steps of the same build at 2,000 positions of the 32,000-token prompt: past token 1,024 the KL median is `5.3e-4`, top-1 agreement is 98.3 %, the chunked path predicts the true next token no better than the one-token path (−0.0026 ± 0.0020 nats, zero within noise), and there is no jump at 1,024 or at any later ring boundary. The old ring overwrite would show up as a KL around `1e-2` with top-1 far below 90 %. Three repeated chunked runs at 32,000 tokens were byte-identical.
+
+**Two and four request slots stay correct.** A 3,072-token prompt gives the same logits, to rounding, whether it runs alone or next to one to three other prompts of mixed lengths that are prefilling and decoding at the same time (past token 1,024: KL median `3e-4` to `7e-4`, the same size as the ordinary chunked-versus-one-token difference of that prompt; top-1 agreement 97.7–99.0 %). A 300-token prompt running beside a neighbour that is already 2,900 tokens in (past the ring size) is unaffected (KL median 0, top-1 100 %). Strata's own `--batch-check`, which compares a 1,500-token prompt alone with the same prompt inside a batch, reports the same small differences at 2 and at 4 slots (mean KL 0.0017; 3 top-1 flips in 65 steps, all at near-ties).
+
+**Speed with several requests at once**, through `strata serve` (unique ~1,900-token prompts, 256 generated tokens each, temperature 1.0, DSpark off, all requests started together):
+
+| Simultaneous requests | Stock: summed decode | Tuned: summed decode | Tuned: per request | Tuned: time to first token |
+|---:|---:|---:|---:|---:|
+| 1 | 42.9 tok/s | **56.8 tok/s (+32 %)** | 56.8 tok/s | 2.0 s |
+| 2 | not run | 63.0 tok/s | 31.5 tok/s | 6.1 s |
+| 4 | 79.2 tok/s | **92.9 tok/s (+17 %)** | 23.2 tok/s | 11.1 s |
+| 8 | not run | 93.3 tok/s | 11.7 tok/s | 24.6 s |
+
+So the tuned build is faster than stock with one request and with four, but adding slots helps total throughput only modestly: two requests share 63 tok/s, four share 93, and eight get no more in total than four while each waits longer for its first token. **How noisy was this?** Each row is the mean of 3 rounds, and the rounds agree within 3 % (one request: 56.8 / 56.9 / 56.8 tok/s), so the rows can be compared with each other; the absolute numbers come from a busy Mac and one workload, and the percentages against stock are plain ratios of two separately started servers, not the alternating pairs our kernel benchmark uses.
+
+**Strata's smaller SQ-15 pack.** All our tuning was done on SQ-20. On Strata's own SQ-15 pack (which stores part of the trunk in 8 bits and also shrinks the experts), the tuned build against a stock-kernel reference build (stock `v0.2.21` kernels plus our measurement hooks and upstream's ring fix) measured **48.0 → 59.9 tok/s (+24.7 ± 0.6 %)** short decode, **43.8 → 54.8 tok/s (+25.0 ± 1.1 %)** 10k decode, and **745 → 833 tok/s (+11.7 ± 0.5 %)** 10k prefill (5 alternating pairs plus a warm-up pair). The gains carry over but are smaller than on SQ-20 (+35.8 % / +34.6 % / +15.5 %); we have not analysed why. On the tuned build, SQ-15 itself decodes +14.7 ± 0.4 % faster than SQ-20 and prefills 4.3 ± 0.5 % slower.
+
+**What these checks leave open:** the long-context check is one document (the 20,000-token prompt is a prefix of the 32,000-token one) at one slot. The chunked-versus-one-token KL median rises slowly with position (about `2e-4` below 16,000 tokens, about `1e-3` above 20,000); we did not find the cause, and over the last 16,000 positions the chunked path is 0.0073 ± 0.0027 nats worse at predicting the next token (2.7 standard errors, small, unexplained). The last row of each 512-token chunk was not compared separately. In the multi-slot check the compared prompt always sat in slot 0, and no prompt longer than 3,072 tokens was tried in a multi-slot batch. The throughput run is one workload with all requests starting together. On SQ-15 we measured speed only: no per-visit check and no quality run was made with the tuned kernels on that pack. Full tables are in [docs/results.md](docs/results.md#measurements-since-v100).
+
+---
+
+## An 8-bit trunk pack (SQ-20-T8-U6): more decode speed from fewer weight bytes
+
+**The idea:** after the kernel loop, most of a decode token's time is spent simply reading weights. About 2.58 GB of each token's reads are the 144 attention matrices of the "trunk", stored as 16-bit numbers (BF16), and another 0.92 GB is the 16-bit **unembed** (the last matrix, which turns the model's state into one score per vocabulary entry). Strata's own smaller SQ-15 pack already stores 60 of those 144 matrices in 8 bits (`Q8_ROW`: one scale per row, then 8-bit integers) and the unembed in 6 bits (`S6_K`). So we built an experimental pack, **`SQ-20-T8-U6`**, that is SQ-20 with *all* 144 attention matrices in `Q8_ROW` and the unembed in `S6_K`, and everything else—the experts, the embedding, every 32-bit tensor, DSpark's weights—copied byte for byte. That removes about 1.85 GB of reads per token.
+
+**How the pack is made (no weights are shipped here):** a script reads your own SQ-20 pack, re-encodes those 145 tensors, and writes a new pack file (18.1 GB instead of 19.3 GB) with an updated index. For `Q8_ROW` each row is divided by `max|w| / 127` and rounded to the nearest integer; for `S6_K` we call the encoder in Strata's own `tools/squant` code. On the tensors we could compare (9 trunk matrices and 192 unembed rows fetched from Strata's SQ-15), our bytes are identical to Strata's. **There is no engine change:** Strata reads each tensor's format from the pack, and its stock `Q8_ROW` and `S6_K` kernels do the rest. The re-encoding script is not in this repository yet; its `Q8_ROW` encoder is the same one as in [tools/strata-q8row-check](tools/strata-q8row-check/README.md).
+
+**What we measured (2026-11-28, tuned build with all 39 patches, DSpark off, the same binary on both packs):**
+
+- **Speed:** short decode **53.1 → 68.7 tok/s (+29.3 ± 0.1 %)**, 10k decode **49.8 → 63.3 tok/s (+27.1 ± 0.3 %)**, 10k prefill unchanged (+0.1 ± 0.2 %), over 5 alternating pairs plus a warm-up pair. The gain is what the saved bytes predict (4.27 ms saved per token against an estimate of 4.4 ms), which says Strata's stock 8-bit and 6-bit kernels are already limited by memory speed on this Mac. Through `strata serve` at temperature 1.0 the same gain shows up on sampled text (67.2 against 52.6 tok/s over whole responses in the GPQA run, 68.4 against 53.7 in the IFEval run).
+- **Likelihood, the main quality test:** on 40 documents the pack had never been screened on (model answers, code, dialogue and tool calls; 9,445 scored tokens), the pack predicts the true next token slightly worse than SQ-20: **+0.0021 nats per token** on average (95 % interval −0.0003 to +0.0045). The bar, fixed before the run, was +0.02 nats, so the pack is **noninferior** with room to spare: about 0.2 % in perplexity. It is not identical—on the dialogue documents alone the interval just excludes zero (+0.0001 to +0.0074).
+- **Generation, as a tripwire for gross damage:** on our frozen slices at temperature 1.0, GPQA Diamond **39/50** (SQ-20: 40/50) and IFEval **91/100** prompts (SQ-20: 89/100); the checker's verdict is PASS. Two runs of the *same* pack differ by this much, so this shows the pack is not broken, not that it is equally good.
+
+**One finding from setting up the per-visit check on this pack:** the tuned build's pooled error against stock kernels was at the usual level (p99 `7.9e-6`), but one cell out of 32,000 was far above the single-cell limit (`5.7e-2` at one position of one layer visit). We traced it: the attention output agreed with a 64-bit reference computation to about `1e-7` in both the old and the new kernel, but at that position the 8th and 9th ranked experts were nearly tied (an estimated score margin of `3e-9` to `4e-8`), and a last-digit rounding difference changed which of the two was routed. The kernel (`astra-026`, patch 10) is correct and no fix was needed; the lesson is that a harmless rounding change can occasionally swap one expert at a near-tie, on any pack.
+
+**What this does not show, and its status:** the evidence is next-token likelihood on 40 documents plus a 150-item generation tripwire. It does not cover tool calls that must execute, code that must run, long-context retrieval, or DSpark (off throughout; no 8-bit pack was run with it). The margin of +0.02 nats is my own choice of acceptable loss. Speed is one machine, one binary, one day; in these runs SQ-20 on the tuned build measured 53.1 tok/s, a little under the 55.4 of the quiet headline run, so compare within a pair and not across days. We did not run this pack on the tuned build directly against stock Strata on SQ-20, so there is no single measured "stock to 8-bit" number. Two of our kept patches (`astra-012` and `fable-003`) only cover 16-bit matrices, so on this pack those matrices run Strata's stock 8-bit kernel; we estimate about 0.4 ms per token is left on the table there (an estimate, not a measurement). The pack is **experimental**: it is not a Strata release, it is not part of `v1.0.0`, and the recommended setup above is unchanged.
+
+<details>
+<summary>All six packs we tried, and the likelihood result by kind of text</summary>
+
+Each pack against SQ-20 on the same tuned binary (5 alternating pairs + 1 warm-up pair, greedy bench, DSpark off, 2026-11-28):
+
+| Pack | Trunk in 8-bit `Q8_ROW` | Unembed | Short decode | 10k decode | 10k prefill |
+|---|---|---|---|---|---|
+| T8S15 | SQ-15's 60 matrices | BF16 | 53.1 → 59.1 (+11.2 ± 0.2 %) | 49.6 → 55.1 (+11.2 ± 0.5 %) | −0.2 ± 0.2 % |
+| T8 | all 144 | BF16 | 49.7 → 59.5 (+19.9 ± 0.8 %, disturbed run) | 45.6 → 54.9 (+20.5 ± 1.5 %) | +1.6 ± 1.0 % |
+| T8-K | all but the 24 `wr_du` | BF16 | 53.5 → 63.5 (+18.7 ± 0.2 %) | 50.3 → 59.1 (+17.6 ± 0.4 %) | +0.3 ± 0.2 % |
+| T8S15-U6 | SQ-15's 60 | `S6_K` | 53.0 → 64.0 (+20.7 ± 0.1 %) | 49.7 → 58.7 (+18.1 ± 1.3 %) | −0.2 ± 0.3 % |
+| T8-UQ8 | all 144 | `Q8_ROW`, 200,058 rows | 51.9 → 66.7 (+28.5 ± 0.5 %) | 49.0 → 61.7 (+25.8 ± 0.3 %) | −0.4 ± 0.2 % |
+| **T8-U6** | **all 144** | **`S6_K`** | **53.1 → 68.7 (+29.3 ± 0.1 %)** | **49.8 → 63.3 (+27.1 ± 0.3 %)** | **+0.1 ± 0.2 %** |
+
+T8-U6 was chosen as the one pack for the confirmation run before any confirmation data existed. Its result by kind of text (paired difference in negative log-likelihood against SQ-20, nats per scored token; 10 documents each):
+
+| Documents | ΔNLL | 95 % interval | KL mean | Top-1 agreement |
+|---|---:|---|---:|---:|
+| **All 40** | **+0.0021** | **−0.0003 to +0.0045** | 0.0023 | 98.6 % |
+| The model's own GPQA / IFEval answers | +0.0020 | −0.0004 to +0.0042 | 0.0029 | 98.1 % |
+| Code | −0.0003 | −0.0037 to +0.0033 | 0.0024 | 98.5 % |
+| Dialogue | +0.0041 | +0.0001 to +0.0074 | 0.0014 | 98.7 % |
+| Tool-call arguments | +0.0027 | −0.0053 to +0.0108 | 0.0022 | 99.9 % |
+
+The interval is a paired bootstrap over documents. Sources of the documents are in [CREDITS.md](CREDITS.md). More detail, including why an earlier screen showed a much larger pooled KL (0.035, almost all of it at prompt positions inside a tool declaration), is in [docs/results.md](docs/results.md#the-8-bit-trunk-pack-sq-20-t8-u6).
+
+</details>
+
+---
+
+## A second latent Strata Metal bug (Q8_ROW unembed offset), reported upstream
+
+Building the 8-bit packs turned up a second bug in Strata's Metal engine—this one **latent: no pack Strata ships triggers it.** A `Q8_ROW` tensor stores one scale per row and then the rows as 8-bit integers, and the Metal kernels look for the integers at 4 bytes times the number of rows they were asked to *compute*. For the unembed that is the wrong number: the tensor stores 201,024 rows but scores are computed for 200,058, so a `Q8_ROW` unembed would be read 3,864 bytes too early and every score would come out wrong, with no error. (The 8-bit pack above is not affected: its unembed is `S6_K`.)
+
+We reported it upstream with a fix as **draft PR [`#7505`](https://github.com/Niko1221/Strata/pull/7505)** (opened 2026-11-29 against Strata `main`): the kernels get the tensor's stored row count as its own argument. With a test pack built for the purpose, the unfixed engine's top token matches the correct one at 0 of 128 positions; the fixed engine's logits match the stored weights exactly, and its output on the released SQ-20 and SQ-15 packs is byte-identical to the unfixed engine's. Everything needed to repeat this on your own SQ-20 pack—the test-pack builder, the check script, the fix as a patch, and our run's output—is in [tools/strata-q8row-check](tools/strata-q8row-check/README.md).
+
+**Not checked:** only Metal on an M3 Max; the fix's one-line change for Strata's newer DFlash 2 drafter only runs on an M5 Max, which I do not have (the PR asks for a tester); Strata's CUDA, HIP and SYCL engines were read but not built or run. The PR is a draft for those reasons, and whether to merge it is the maintainers' call.
+
+---
+
 ## Correctness checking and honest blind spots
 
 Checking GPU math proved harder than speeding it up. Because Inkling 2 Mini loops through 48 layer visits per token, tiny harmless **floating-point rounding** shifts (from adding numbers in a different order) snowball across layers—making end-to-end **logits** (raw next-word scores) and greedy token-for-token checks unable to separate harmless reorders from a planted 0.1 % math bug.
@@ -278,7 +369,8 @@ Instead, every kernel-speed candidate had to be **deterministic** across two run
 
 - **Tiny math bugs (< 0.1 %) can slip through:** by extrapolation, a systematic bug around ~0.01 % sits below our `4e-5` noise floor.
 - **Prefill math reorders are not verified:** our per-visit check covers single-token decode (`M = 1`) only; any speed patch that changes prefill bytes is held aside rather than cleared. (Only the explicit stock ring fix in patch 39 changes prefill past 1,024 tokens, validated separately against one-token decode.)
-- **Unexercised serving modes:** automated checks test single-stream decode up to 2,000 tokens (640 in the base per-visit check plus one 256-token window at 9,744–9,999; 24 chunk sizes up to 2,304 tokens; ring fix up to 4,352 tokens). They never run **multi-slot (concurrent-user) serving**, **DSpark on** in full serving, or **contexts past 16,384 tokens** in the gate (though static review checked 65k bounds and a 20.8k-token tool-using agent session passed end to end).
+- **Serving modes the automated gate does not exercise:** automated checks test single-stream decode up to 2,000 tokens (640 in the base per-visit check plus one 256-token window at 9,744–9,999; 24 chunk sizes up to 2,304 tokens; ring fix up to 4,352 tokens). The gate itself never runs **multi-slot (concurrent-user) serving**, **DSpark on** in full serving, or **contexts past 16,384 tokens** (static review checked 65k bounds and a 20.8k-token tool-using agent session passed end to end). Two of those gaps were checked once by hand after the release (2026-11-28, [details](#checked-after-the-release-long-prompts-several-request-slots-and-the-sq-15-pack)): a 32,000-token prompt, and 2 and 4 request slots with mixed prompt lengths. Those were one-off checks on one prompt set, not gates that every patch went through, and they compare the release build with itself (chunked against one-token, batched against alone), not with stock. **DSpark on in full serving** with the tuned build is still only measured for speed, never checked for output quality.
+- **A harmless rounding change can still swap one routed expert:** while setting up the per-visit check on the 8-bit trunk pack we found one cell out of 32,000 far above the single-cell limit, and traced it to a near-tie between the 8th and 9th ranked expert rather than to a kernel error (see [the 8-bit trunk section](#an-8-bit-trunk-pack-sq-20-t8-u6-more-decode-speed-from-fewer-weight-bytes)). The same kind of flip can happen on SQ-20 at some prompt position we did not test.
 - **Subnormal half-precision assumption (`neon-023`):** prefill SF4 weight decoding builds ±0.5 weights via subnormal FP16 bit patterns—verified bit-identical on M3 Max, though a future GPU or compiler setting that flushes subnormal halves to zero would break prefill silently.
 - **Low statistical power on quality slices:** 50 GPQA items and 100 IFEval prompts catch large drops (~5+ net missed items), not subtle 1-point drift, and their prompts stay below 1,024 tokens (so they do not measure the ring fix's impact on long-prompt answers). The final two speed keeps after the 34-keep pass (`neon-052`, `neon-053`) and patches 37–38 are bit-exact on decode and prefill below 1,024 tokens, so served outputs on those slices are identical and no new quality run is needed.
 
@@ -286,7 +378,7 @@ Instead, every kernel-speed candidate had to be **deterministic** across two run
 
 ## How to use it
 
-`v1.0.0` ships this README, [CREDITS.md](CREDITS.md), [LICENSE](LICENSE), [docs/](docs/measurement.md), the clean patch series under `patches/strata-0.2.21/` (`apply.sh`, `README.md`, `LICENSE-STRATA`, and patches `0001`–`0039`), and the public [scoreboard](results/scoreboard.tsv) (with [results/README.md](results/README.md)); the Python automation harness will follow in a later release. No forked engine and no model weights are included. Recommended serving flags: **`--draft off`** and **single-slot (`parallel` 1)**.
+`v1.0.0` ships this README, [CREDITS.md](CREDITS.md), [LICENSE](LICENSE), [docs/](docs/measurement.md), the clean patch series under `patches/strata-0.2.21/` (`apply.sh`, `README.md`, `LICENSE-STRATA`, and patches `0001`–`0039`), and the public [scoreboard](results/scoreboard.tsv) (with [results/README.md](results/README.md)); the Python automation harness will follow in a later release. No forked engine and no model weights are included. (Added after the tag: [tools/strata-q8row-check](tools/strata-q8row-check/README.md), the reproduction kit for the upstream `Q8_ROW` bug report; it is not needed to use the patches.) Recommended serving flags: **`--draft off`** and **single-slot (`parallel` 1)**.
 
 1. Make sure you have macOS on Apple Silicon, Xcode Command Line Tools (`clang`, Metal), `git`, and `cmake` (`ninja` is used automatically if installed).
 2. Run `patches/strata-0.2.21/apply.sh`. It clones upstream [Strata](https://github.com/Niko1221/Strata) (or uses an existing clean checkout), creates branch `inkling-tuned-0.2.21` at tag `v0.2.21`, applies all 39 clean `0001`–`0039` patches with `git am` (debug/profiling hooks stripped; Strata's MIT notice preserved), and builds `strata-inkling`.
@@ -328,9 +420,9 @@ Compatibility is keyed on the **engine component version** (`strata-inkling` `0.
 
 Items outside the completed speed-preserving kernel loop (not part of `v1.0.0`):
 
-- **oMLX comparison (done):** measured through each server's API on this Mac, our release runs ~1.35× `oMLX` 0.8.2 on its own `oQ4e` quant and ~1.5× on the original checkpoint across decode and prefill (full write-up not published yet); upstreaming our cleanest patches to Strata remains ahead.
+- **oMLX comparison (done):** measured through each server's API on this Mac, our release runs ~1.35× `oMLX` 0.8.2 on its own `oQ4e` quant (decode and prefill) and ~1.5× on the original checkpoint for decode (~1.4× for prefill); it is not a like-for-like comparison (numbers and caveats now in [docs/results.md](docs/results.md#omlx-082-through-each-servers-api)); upstreaming our cleanest kernel patches to Strata remains ahead.
 - **LoopCD (tested, negative):** Apple's training-free looped decoding (arXiv 2610.02185) was negative on Inkling 2 Mini in teacher-forced screens (2 core loops cost +0.55 nats/token, and every guidance setting scored worse than plain decoding).
-- **8-bit dense trunk (exploring):** cutting roughly 1.7 GB/token of weight traffic (estimated; changes model numerics and requires quality evaluation) is now being explored.
+- **8-bit dense trunk (measured, experimental):** done as a pack re-encode rather than a kernel change; it cuts about 1.85 GB/token of weight traffic for **+29 %** decode and passed our likelihood and quality checks (see [An 8-bit trunk pack](#an-8-bit-trunk-pack-sq-20-t8-u6-more-decode-speed-from-fewer-weight-bytes)). Kernel tuning for the 8-bit formats has not been done.
 - **Still parked:** multi-row verify kernels (`M = 2..8`, so DSpark and kernel tuning could stack on greedy decoding) and multi-lane batching for running many local agents on one server.
 
 ---

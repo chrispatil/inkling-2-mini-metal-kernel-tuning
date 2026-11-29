@@ -8,7 +8,7 @@ Where an outside engine is GPL-licensed (`inky`, `erisinky`), we took **ideas on
 
 | Source | Link | Licence | How it shaped this project |
 |---|---|---|---|
-| Strata (Niko1221 and contributors) | https://github.com/Niko1221/Strata | MIT | The inference engine we patch and benchmark (`v0.2.21`, `strata-inkling` 0.1.67); its built-in parity tools (`--dump-ref`, `--kld-eval`, `--ring-check`) became our correctness reference, and its own `hy4flash` commit (`fe6977c0d`) informed our two-buffer host commit (`fable-017`). |
+| Strata (Niko1221 and contributors) | https://github.com/Niko1221/Strata | MIT | The inference engine we patch and benchmark (`v0.2.21`, `strata-inkling` 0.1.67); its built-in parity tools (`--dump-ref`, `--kld-eval`, `--ring-check`) became our correctness reference, and its own `hy4flash` commit (`fe6977c0d`) informed our two-buffer host commit (`fable-017`). Its SQ-15 pack and `tools/squant` codecs are the model for our experimental 8-bit trunk pack (same `Q8_ROW` and `S6_K` formats, extended to all 144 attention matrices; `S6_K` encoded with Strata's own code). |
 | Grasseed (Strata PR #7098, issue #7024) | https://github.com/Niko1221/Strata/pull/7098 | MIT | Page-rounded local K/V ring sizing (`1,536` rows at default chunk 512) and per-slot batch-splitting design adopted in our patch 39 (`0039-metal-size-the-local-K-V-ring-for-window-plus-chunk-.patch`), where we additionally hoisted the ring-index modulo out of the hot attention loops. |
 | Inkling 2 Mini (Thinking Machines Lab) | https://thinkingmachines.ai/news/inkling-2-mini | Apache-2.0 (per Artificial Analysis) | The target model. Weights belong to Thinking Machines Lab and are not redistributed here. |
 | inky (Glenn Fiedler, Rowan Claude, Eris) | https://github.com/robotgamedevelopers/inky | GPL-3.0-or-later | Ideas only, no code: lossless BF16 storage of F32 router/controller matrices (re-implemented independently in `astra-020`), plus ideas considered for controller/expert fusion, long-context split policy, and multi-lane serving. |
@@ -36,6 +36,8 @@ Where an outside engine is GPL-licensed (`inky`, `erisinky`), we took **ideas on
 | Apple (via published specifications) | — | Memory-bandwidth specs: M3 Max 400 GB/s, M5 Pro up to 307 GB/s. |
 | `mlx-lm` PRs #2061 and #2086 (jundot) | https://github.com/ml-explore/mlx-lm/pull/2086 | Reference numbers for fused vs plain MLX Inkling 2 Mini kernels on M3 Ultra (read, not used). |
 | LithosAI blog & Tellusim "MultiDrawIndirect and Metal" | https://www.lithosai.com/blog/lithos-metal , https://tellusim.com/metal-mdi | Background reading on Metal dispatch overhead and indirect command buffer costs. |
+| GPQA Diamond (Rein et al.) | https://github.com/idavidrein/gpqa | Frozen 50-item slice for the end-to-end quality checkpoints (CC BY 4.0; the dataset's terms ask that examples not be published in plain text, and none are published here). |
+| IFEval (Zhou et al., Google Research) | https://github.com/google-research/google-research/tree/master/instruction_following_eval | Frozen 100-prompt slice for the end-to-end quality checkpoints (Apache-2.0). |
 | Simon Willison, "details-summary" pattern | — | Inspired our layered README style: plain prose on top, technical detail folded one level deep in `<details><summary>` blocks. |
 
 ## Prompt texts used by the gate and benchmarks
@@ -50,15 +52,26 @@ Where an outside engine is GPL-licensed (`inky`, `erisinky`), we took **ideas on
 | `loop/prompts/text/tool_call.txt` | Synthetic flight-search prompt formatted with Inkling 2 Mini's `chat_template.jinja` (Apache-2.0). |
 | `loop/prompts/text/factual.txt` | Original short prose on the Rhine written for this harness (MIT). |
 
+## Documents used to check the 8-bit trunk pack
+
+*(The 40-document confirmation set is not published here; its sources are credited upfront. Licences as read on the dataset cards and package metadata on 2026-11-27.)*
+
+| Kind of text (10 documents each) | Source & licence |
+|---|---|
+| Model answers | SQ-20's own responses to 5 GPQA Diamond items (CC BY 4.0) and 5 IFEval prompts (Apache-2.0) from an earlier stock quality run. |
+| Code | One file each from ten open-source projects: tomli (MIT), python-dotenv (BSD-3-Clause), tyro (MIT), beautifulsoup4 (MIT), PyYAML (MIT), globset (Unlicense OR MIT), strsim (MIT), fastrand (Apache-2.0 OR MIT), NumPy (BSD-3-Clause), PptxGenJS (MIT). |
+| Dialogue | OpenAssistant OASST1, validation split (https://huggingface.co/datasets/OpenAssistant/oasst1, Apache-2.0): English conversations written by volunteers. |
+| Tool calls | Berkeley Function Calling Leaderboard v3, `parallel_multiple` (https://huggingface.co/datasets/gorilla-llm/Berkeley-Function-Calling-Leaderboard, Apache-2.0): tool definitions, requests, and reference calls. |
+
 ## Tools and AI contributors
 
 | Contributor | Role |
 |---|---|
 | Prime Agent (Prime Intellect) | Agent harness everything ran inside. |
-| GPT-6.2 Astra (OpenAI) | Patch author: wrote 49 candidate patches (12 kept), establishing the early decode gains (router selection, split-K attention, cooperative F32 GEMVs, lossless BF16 views, AttnRes pair groups); also ran edge-case review of Fable's 10 patches. |
-| Claude Fable 5.2 (Anthropic) | Patch author: wrote 28 candidate patches (10 speed keeps + `fable-023` nil-encoder fix), focusing on single-token decode barrier-group removal, wide 1024-thread vector kernels, dispatch-list reuse, and overlapped two-buffer host commits; also ran edge-case review of the 15 non-Fable later patches (uncovering the stock ring bug). |
+| GPT-6.2 Astra (OpenAI) | Patch author: wrote 49 candidate patches (12 kept), establishing the early decode gains (router selection, split-K attention, cooperative F32 GEMVs, lossless BF16 views, AttnRes pair groups); also ran edge-case review of Fable's 10 patches. After the release: reviewed the 8-bit trunk plan and diagnosed the router near-tie found in its per-visit check. |
+| Claude Fable 5.2 (Anthropic) | Patch author: wrote 28 candidate patches (10 speed keeps + `fable-023` nil-encoder fix), focusing on single-token decode barrier-group removal, wide 1024-thread vector kernels, dispatch-list reuse, and overlapped two-buffer host commits; also ran edge-case review of the 15 non-Fable later patches (uncovering the stock ring bug). After the release: designed, built and analysed the 8-bit trunk pack experiment, found the latent `Q8_ROW` unembed offset bug, and wrote the upstream fix and the `tools/strata-q8row-check` kit. |
 | Gemini 4 Neon (Google) | Patch author: wrote 60+ candidate patches (14 speed keeps + `neon-056` portability guard + patch 39 ring fix), driving the bit-exact prefill speedups (MoE 8-row and 2-SIMD-group tiles, attention fast paths, table-free SF4 and E4M3 dequant, prefill fusions); also helped write this public repository. |
-| Claude Sonnet 5.5 (Anthropic) | Built the automation and verification harness (engine hooks, loop runner, gate, per-visit check, long-context window, profiling hooks, GPQA/IFEval quality runner, noise audit) and led the research synthesis. |
+| Claude Sonnet 5.5 (Anthropic) | Built the automation and verification harness (engine hooks, loop runner, gate, per-visit check, long-context window, profiling hooks, GPQA/IFEval quality runner, noise audit) and led the research synthesis. Also ran the oMLX comparison and, after the release, the 32,000-token and multi-slot checks. |
 | Claude Haiku 5.5 (Anthropic) | Ran six read-only research passes across public Metal inference engines and papers to populate the ideas ledger. |
 | GPT-6.1 Terra (OpenAI) | Mapped Strata v0.2.21's Inkling Metal kernels before tuning began, ran adversarial reviews of the runner and engine hooks, and wrote the `inky` study. |
 | Claude (Anthropic) | Orchestration, planning, coordination, edge-case code review of early kept patches, and decisions with Chris. |

@@ -4,6 +4,8 @@ This page is the full numerical ledger for the **39 release patches**—**36 ker
 
 **Important reading rule:** every candidate patch was timed against the build it was added to (its `base` commit), **not** against stock Strata. Per-patch percentages therefore **do not add up**—each builds on a faster base, and some interact. Total gains against unmodified stock come only from the separate 10-pair stock-versus-head runs below.
 
+**Added 2026-11-29:** measurements made after the `v1.0.0` tag—the release build at 32,000 tokens and with several request slots, the tuned kernels on Strata's SQ-15 pack, an experimental 8-bit trunk pack, the oMLX comparison, and our upstream reports—are at the end of this page under [Measurements since v1.0.0](#measurements-since-v100). The patch ledger itself is unchanged.
+
 ---
 
 ## Cumulative stock-versus-head milestones
@@ -117,3 +119,175 @@ Out of 133 real candidate runs (excluding 10 phase-2 calibration patches):
 The full 122-candidate public scoreboard lives in [results/scoreboard.tsv](../results/scoreboard.tsv) (with column notes in [results/README.md](../results/README.md)).
 
 </details>
+
+---
+
+## Measurements since v1.0.0
+
+Everything in this section was measured after the release tag (2026-11-27 to 2026-11-29) on the same M3 Max 64 GB, with DSpark off unless a row says otherwise. None of it changes the patch series. These are separate one-off measurements, each with its own conditions; several ran on a Mac that was in normal use, and each subsection says so.
+
+### Release build at long context (20,000 and 32,000 tokens)
+
+Build: the 39-patch release binary (`SWA KV ring=1536`), SQ-20, `--draft off`, `--max-context 65536`, one slot, 2026-11-28. One long English prompt of 32,000 token ids; the 20,000-token prompt is its first 20,000 ids. The judge in both tests is the same build's own one-token path, which cannot overwrite a ring slot.
+
+Upstream `--ring-check 32` with 64-row batches (`INK_RING_CHECK_BATCH=64`), release binary:
+
+| Prompt | Rows compared | KL median / max (all rows) | Rows ≥ 1,024: n, KL median, top-1 | Result |
+|---|---:|---|---|---|
+| 20,000 ids | 633 | `1.59e-4` / 0.098 | 601, `1.61e-4`, 98.5 % | **ok** |
+| 32,000 ids | 1,008 | `5.22e-4` / 0.098 | 976, `5.57e-4`, 98.3 % | **ok** |
+
+Prefill in 512-token chunks against one-token steps, 2,000 positions of the 32,000-token prompt (every 16th position; these dumps came from a build with the release's kernels plus dump hooks in the command-line front end only):
+
+| Positions | n | KL median | KL mean | KL max | Top-1 agreement | `log p(true next token)`, chunked minus one-token |
+|---|---:|---:|---:|---:|---:|---:|
+| < 1,024 | 64 | `1.10e-4` | `7.9e-4` | `9.4e-3` | 100 % | −0.0017 ± 0.0042 |
+| ≥ 1,024 | 1,936 | `5.32e-4` | `2.14e-3` | 0.182 | 98.3 % | −0.0026 ± 0.0020 |
+| ≥ 4,096 | 1,744 | `5.73e-4` | `2.19e-3` | 0.182 | 98.4 % | −0.0027 ± 0.0022 |
+| ≥ 16,384 | 976 | `1.01e-3` | `2.70e-3` | 0.182 | 98.1 % | −0.0073 ± 0.0027 |
+| 20,000-id prompt, ≥ 1,024 | 1,186 | `1.71e-4` | `1.72e-3` | 0.098 | 98.5 % | +0.0004 ± 0.0026 |
+
+- In every 1,024-position block the KL median is between `2e-7` and `2.2e-3` and top-1 agreement between 93.8 % and 100 %; there is no step at 1,024, 2,048, or any other ring boundary. Stock's ring overwrite would show as a KL around `1e-2` with top-1 far below 90 % (see the ring-fix table in the [README](../README.md)).
+- The chunk-512 dumps are byte-identical across repeated runs (3 runs at 32,000 ids, 2 at 20,000).
+- **Unexplained:** the KL median rises slowly with position (about `2e-4` below 16,000, about `1e-3` above 20,000). A steady rise is what accumulating rounding differences between two kernel paths would look like, but we have no comparison that separates that from a small remaining effect. Over the last 16,000 positions the chunked path predicts the next token 0.0073 ± 0.0027 nats worse (2.7 standard errors). The worst single position (20,400; KL 0.18) has the same top-1 token on both paths.
+- **Not done:** comparing the last row of each 512-token chunk with the other rows (the one-token reference kept only every 16th position, and chunk-512 last rows are not among them).
+
+### Release build with several request slots
+
+**Correctness** (2026-11-28, SQ-20, `--draft off`). Strata's `--batch-check` on the release binary (`--parallel K --chunk 512`, a 1,500-token prompt, 65 steps; slot 0 alone against slot 0 inside a batch of K):
+
+| K | Mean KL | Max KL | Top-1 flips | Flips where the solo top-1/top-2 gap was > 0.5 |
+|---:|---:|---:|---:|---:|
+| 2 | 0.001701 | 0.011952 | 3 | 0 |
+| 4 | 0.001701 | 0.011952 | 3 | 0 |
+
+The three flips are near-ties (solo gaps 0.12, 0.008, and 0.125), and K = 2 and K = 4 give identical numbers.
+
+Mixed prompt lengths (`--parallel` 2 or 4, `--max-context 16384`, the build with dump hooks described above): a 3,072-token target prompt in slot 0 while other prompts (300, 1,300, and 3,072 tokens) prefill and decode in the other slots during the same steps. Positions ≥ 1,024 of the target:
+
+| Scenario | Slots | Compared with | n | KL median / mean / max | Top-1 | `log p` difference ± SE |
+|---|---:|---|---:|---|---:|---:|
+| Alone, chunk 64 | 1 | alone, one-token | 2,047 | `7.2e-4` / `1.9e-3` / 0.054 | 97.3 % | −0.0021 ± 0.0019 |
+| Alone, chunk 256 | 1 | alone, one-token | 511 | `7.7e-4` / `1.7e-3` / 0.026 | 98.0 % | +0.0054 ± 0.0037 |
+| One-token + a 300-token companion | 2 | alone, one-token | 2,047 | `3.0e-4` / `9.6e-4` / 0.046 | 98.6 % | −0.0002 ± 0.0014 |
+| One-token + three companions | 4 | alone, one-token | 2,047 | byte-identical to the row above | | |
+| Chunk 64 + three companions | 4 | alone, chunk 64 | 2,047 | `6.9e-4` / `1.6e-3` / 0.069 | 97.7 % | +0.0023 ± 0.0016 |
+| Chunk 256 + three companions | 4 | alone, chunk 256 | 511 | `6.9e-4` / `1.7e-3` / 0.069 | 99.0 % | −0.0028 ± 0.0033 |
+| 300-token target + a companion 2,900 tokens in | 2 | alone, one-token | 300 | 0.0 / `3e-5` / `1.1e-3` | 100 % | +0.0002 ± 0.0004 |
+
+Running next to other prompts changes the target's logits by rounding only (a two-row step takes a different kernel path than a one-row step), at the size of the ordinary chunked-versus-one-token difference of the same prompt, with nothing extra past token 1,024. **Caveat:** the compared prompt was always in slot 0; slots 1–3 were not compared directly, and no prompt longer than 3,072 tokens was tried in a multi-slot batch.
+
+**Throughput through `strata serve`** (2026-11-28). Per configuration: start the server, one unmeasured warm-up request, then 3 rounds of N simultaneous streamed requests. Each request is a unique prompt of about 1,890 tokens (1,848 to 2,302; no prefix reuse) with 256 generated tokens at temperature 1.0, top-k 64. Server: SQ-20, `--max-context 65536`, `--draft off`, `parallel` N. Stock engine = the shipped `strata-inkling` 0.1.67 (measured at 1 and 4 only). Mean of 3 rounds:
+
+| Engine | `parallel` | Summed decode (tok/s) | Per request (tok/s; slowest) | Time to first token, mean / max (s) | Prefill (tok/s) | Whole round incl. prefill (tok/s) | KV cache (GiB) | Peak wired memory (GB) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Tuned | 1 | **56.8** | 56.8 (56.8) | 2.0 / 2.0 | 927 | 39.2 | 2.2 | 29.1 |
+| Stock | 1 | 42.9 | 42.9 (42.9) | 2.4 / 2.4 | 802 | 30.9 | 2.2 | 29.2 |
+| Tuned | 2 | 63.0 | 31.5 (31.5) | 6.1 / 6.2 | 613 | 35.9 | 4.5 | 31.2 |
+| Tuned | 4 | **92.9** | 23.2 (21.5) | 11.1 / 11.4 | 665 | 46.3 | 8.9 | 37.8 |
+| Stock | 4 | 79.2 | 19.8 (18.3) | 12.7 / 13.2 | 577 | 39.8 | 8.6 | 35.4 |
+| Tuned | 8 | 93.3 | 11.7 (8.3) | 24.6 / 27.0 | 590 | 43.4 | 17.9 | 45.2 |
+
+All timings are client-side: decode is tokens after the first divided by first-to-last-chunk time; prefill is total prompt tokens divided by the longest time to first token (a lower bound).
+
+- Tuned against stock: **+32 %** decode at one request and **+17 %** summed decode at four; prefill 1.15× at both.
+- Batched decode scales weakly in this engine: 56.8 → 63.0 → 92.9 → 93.3 tok/s summed for 1 / 2 / 4 / 8 requests. We did not profile why.
+- Several prompts prefill together at 590–670 tok/s against 927 for one, so time to first token grows faster than the number of requests. Stock shows the same shape.
+- For this workload the best whole-round throughput is at `parallel` 4 (46.3 tok/s, 1.18× `parallel` 1).
+- **Noise and limits:** the Mac was not quiet—`corespotlightd` at 150–220 % CPU (Spotlight indexing was on), `mediaanalysisd` around 100 %, Messages at 75–87 %, and a 14 GB download ran throughout. The three rounds of each configuration agree within 3 % (one request: 56.8 / 56.9 / 56.8 tok/s), but absolute numbers may be a few percent below a quiet run. Tuned and stock ran as separately started servers, not as alternating pairs. It is one workload: all requests start together, prompts of about 1,900 tokens, 256 generated tokens; staggered arrivals and long contexts in many slots were not measured. Sampling at temperature 1.0 means the generated text differs between runs; only speed is compared.
+
+### Tuned kernels on Strata's SQ-15 pack
+
+All tuning and all gates used SQ-20. On 2026-11-28 we timed Strata's released SQ-15 pack with the same paired benchmark (5 alternating pairs + 1 warm-up pair, greedy, DSpark off):
+
+| Comparison | Short decode | 10k decode | 10k prefill |
+|---|---|---|---|
+| Tuned build against a stock-kernel reference build, both on SQ-15 | 48.0 → 59.9 tok/s (**+24.7 ± 0.6 %**) | 43.8 → 54.8 tok/s (**+25.0 ± 1.1 %**) | 745.4 → 832.7 tok/s (**+11.7 ± 0.5 %**) |
+| SQ-15 against SQ-20, both on the tuned build | 53.4 → 61.3 tok/s (+14.7 ± 0.4 %) | 50.4 → 57.3 tok/s (+13.5 ± 1.0 %) | 899.3 → 860.4 tok/s (−4.3 ± 0.5 %) |
+
+- The stock arm of the first row is a reference build with stock `v0.2.21` kernels, our measurement hooks, and upstream's ring fix (PR `#7098`), because the shipped engine cannot be driven by this benchmark.
+- Both rows were noisier than our usual limit of 1 % run-to-run CV: in the first row the tuned arm had a CV of 1.3–2.2 % (stock arm 0.3–0.5 %), and in the second row the SQ-20 arm had 1.2–1.7 %. Read the standard errors accordingly.
+- The gains are smaller than on SQ-20 (+35.8 % / +34.6 % / +15.5 %). We have not analysed why.
+- Speed only: no per-visit check and no GPQA/IFEval run was made with the tuned kernels on SQ-15.
+
+### The 8-bit trunk pack (SQ-20-T8-U6)
+
+**What it is.** SQ-20 with the 144 dense attention matrices (six per layer: `wq_du`, `wk_dv`, `wv_dv`, `wr_du`, `wo_ud`, `gate_attn`) re-encoded from BF16 to `Q8_ROW`, and the unembed from BF16 to `S6_K`. Experts, embedding, all F32 tensors, and DSpark's tensors are copied byte for byte. `Q8_ROW` per row: scale = `max|w| / 127`, `q = round(w / scale)` clipped to ±127. `S6_K`: the encoder in Strata's `tools/squant/codecs.py`. The source SQ-20 file was checked against Strata's published digest; the output is 18,135,547,904 bytes (SQ-20: 19,346,685,952). For the 9 trunk matrices and 192 unembed rows we fetched from Strata's own SQ-15 pack, our encoder's bytes are identical to Strata's. No engine change is involved, and no weights are published here.
+
+**Rule, fixed before the runs:** the pack passes if the mean over documents of the paired next-token ΔNLL against SQ-20 is at most +0.02 nats (upper end of the 95 % interval); a first screen may only reject packs; speed is measured on the survivors; the fastest eligible pack becomes the single pack for one confirmation run on unseen documents.
+
+**Engine for every run:** the tuned build with all 39 patches (the loop's own build of commit `f28aa2b13`, which has the release's kernels plus measurement hooks), `--draft off`.
+
+**Speed** (5 alternating pairs + 1 warm-up pair, greedy bench; tok/s base → candidate, paired gain ± SE):
+
+| Comparison | Short decode | 10k decode | 10k prefill |
+|---|---|---|---|
+| T8S15 (SQ-15's 60 matrices, BF16 unembed) vs SQ-20 | 53.1 → 59.1 (+11.2 ± 0.2 %) | 49.6 → 55.1 (+11.2 ± 0.5 %) | −0.2 ± 0.2 % |
+| T8 (all 144, BF16 unembed) vs SQ-20 | 49.7 → 59.5 (+19.9 ± 0.8 %) | 45.6 → 54.9 (+20.5 ± 1.5 %) | +1.6 ± 1.0 % |
+| T8-K (all but the 24 `wr_du`) vs SQ-20 | 53.5 → 63.5 (+18.7 ± 0.2 %) | 50.3 → 59.1 (+17.6 ± 0.4 %) | +0.3 ± 0.2 % |
+| T8S15-U6 (SQ-15's 60, `S6_K` unembed) vs SQ-20 | 53.0 → 64.0 (+20.7 ± 0.1 %) | 49.7 → 58.7 (+18.1 ± 1.3 %) | −0.2 ± 0.3 % |
+| T8-UQ8 (all 144, shortened `Q8_ROW` unembed) vs SQ-20 | 51.9 → 66.7 (+28.5 ± 0.5 %) | 49.0 → 61.7 (+25.8 ± 0.3 %) | −0.4 ± 0.2 % |
+| **T8-U6 (all 144, `S6_K` unembed) vs SQ-20** | **53.1 → 68.7 (+29.3 ± 0.1 %)** | **49.8 → 63.3 (+27.1 ± 0.3 %)** | **+0.1 ± 0.2 %** |
+| T8-U6 vs T8 (the unembed alone) | 63.9 → 69.6 (+8.9 ± 0.1 %) | 59.4 → 63.9 (+7.7 ± 0.3 %) | −0.1 ± 0.1 % |
+
+- The T8-vs-SQ-20 run was disturbed (its SQ-20 arm had a run-to-run CV of 8 %; our limit for a quiet run is 1 %), and the T8-UQ8 run's SQ-20 arm had a CV of 1.2–1.5 %. In the T8-U6 run the SQ-20 arm stayed under 1 % on both decode cases (0.93 % and 0.96 %) and was 1.3 % on prefill.
+- The gain matches the bytes: T8-U6 saves 4.27 ms per token at short context (18.83 → 14.56 ms) against a pre-run estimate of 4.4 ms. So Strata's stock `Q8_ROW` and `S6_K` kernels are memory-bound on this Mac (inferred from whole-token times; no per-kernel profile was taken on these packs).
+- Prefill is unchanged for these packs, apart from the disturbed run.
+- The SQ-20 arm reads 53 tok/s here against 55.4 in the quiet headline run of the release; compare within a pair.
+- This pack on the tuned build was not timed directly against stock Strata on SQ-20.
+
+**Likelihood screen on the five gate texts** (4,036 next-token targets): no pack was rejected. For T8-U6 the mean ΔNLL over texts was −0.015 nats and the pooled mean KL 0.035. That pooled KL looks alarming next to the 0.002 below, and it is an artefact worth knowing about: 87 % of it comes from the `tool_call` text, and 80 % of that from 26 positions, 24 of which sit inside the JSON of the tool *declaration* in the prompt, where SQ-20 itself is erratic (it gives the true next token an NLL of up to 16.6 nats there). Those positions are prompt text that is never sampled in serving. Our kernel patches alone show the same pattern (tuned against stock kernels, both on SQ-20: KL 0.046 on `tool_call` against `2e-5` to `1.2e-3` on the other four texts). Without `tool_call`, T8-U6's screen ΔNLL is +0.003. The median position has KL 0.002.
+
+**Confirmation on 40 unseen documents** (T8-U6 against SQ-20, teacher-forced, 9,445 scored tokens; four kinds of text, ten documents each; interval = paired bootstrap over documents, stratified by kind):
+
+| Documents | ΔNLL (nats per token) | 95 % interval | Worst document | KL mean | Top-1 agreement |
+|---|---:|---|---:|---:|---:|
+| **All 40 (mean over documents)** | **+0.0021** | **−0.0003 to +0.0045** | | 0.0023 | 98.6 % |
+| The model's own GPQA / IFEval responses | +0.0020 | −0.0004 to +0.0042 | +0.007 | 0.0029 | 98.1 % |
+| Code | −0.0003 | −0.0037 to +0.0033 | +0.011 | 0.0024 | 98.5 % |
+| Dialogue | +0.0041 | +0.0001 to +0.0074 | +0.011 | 0.0014 | 98.7 % |
+| Tool-call arguments | +0.0027 | −0.0053 to +0.0108 | +0.023 | 0.0022 | 99.9 % |
+
+- Verdict by the rule: **noninferior** (upper end +0.0045 ≤ +0.02). A second comparison with both sides at their best-fitting temperature gives +0.0009 (−0.0002 to +0.0021).
+- The pack is not identical to SQ-20: the estimate is positive in three of four kinds and the dialogue interval excludes zero. The size is about 0.2 % in perplexity.
+- Top-1 accuracy on the true next token: 80.29 % (SQ-20) and 80.28 % (pack); 38 decisions fixed, 39 broken.
+- Limits: the tool-call documents have only 73–172 scored tokens each; the answers are SQ-20's own sampled text on 10 items that are also in the generation slices below, so the two checks are not fully independent; the temperature control turned out weaker than intended (both sides chose the edge of the grid, 1.3).
+
+**Generation slices** (through `strata serve`, temperature 1.0, top-k 64, thinking effort low, DSpark off; two runs in one session on the same binary):
+
+| | SQ-20 | T8-U6 | Discordant items (SQ-20 only / T8-U6 only) | One-sided p that T8-U6 is worse |
+|---|---:|---:|---|---:|
+| GPQA Diamond, 50 items | 40 | 39 | 3 / 2 | 0.50 |
+| IFEval, 100 prompts (all instructions followed) | 89 | 91 | 4 / 6 | 0.83 |
+| IFEval, 154 instructions | 143 | 145 | | 0.79 |
+
+Checker verdict: PASS. No truncated responses and no unanswered GPQA item in either run. Served speed over whole responses: 67.2 against 52.6 tok/s (GPQA) and 68.4 against 53.7 (IFEval). This is a tripwire for gross damage, not a test of equality: a drop of several points would pass it.
+
+**The per-visit check on this pack, and a benign router near-tie.** Against stock kernels on T8-U6, the tuned build's pooled per-visit p99 is `7.9e-6` (limit `4e-5`) and the 10k window gives `MATCH`, but one cell of 32,000 on one prompt (position 501, the output of layer visit 10) reached `5.7e-2`, far above the `3e-3` single-cell limit, with the next three positions at `1e-3` to `3e-3`. Bisecting over the kept patches pointed at `astra-026` (patch 10, the SIMD merge of the 16 attention partitions). A paired capture of the old and new merge at that position, checked against a 64-bit CPU reference, found both correct: attention output within `8.3e-8` and `7.3e-8` relative L2 of the reference, all 16 partitions populated, the sink counted once. What changed is the routing: the first seven selected experts are the same, and the eighth is expert 70 with the old merge and expert 89 with the new one, at an estimated score margin of `2.9e-9` to `4.1e-8` between ranks 8 and 9. Swapping one expert replaces a whole vector in the layer's output, and the 4-tap short convolution carries it over the next three positions. Conclusion: the kernel is right, no fix is needed, and the same kind of flip can occur on SQ-20 at a prompt position we did not test (none was found in the SQ-20 gate runs). For checking, it means the single-cell rule can fire on a correct patch, and such a cell has to be diagnosed rather than waved through.
+
+**What the pack's result does not cover:** tool calls that must execute, code that must run, long-context retrieval, any use with DSpark (no 8-bit pack was run with DSpark on), other Macs. The pack is experimental and is not a Strata release.
+
+### oMLX 0.8.2 through each server's API
+
+Measured 2026-11-27 on the same Mac: oMLX 0.8.2 (MLX, with its own Inkling 2 model code) against Strata stock and the 39-patch release, each through its own OpenAI-compatible HTTP API, one server at a time. Same streamed chat request on every server (a 49-token and a 10,071-token prompt, 256 generated tokens, no prefix reuse, `reasoning effort low`), 3 blocks per server in rotated order, 3 requests per cell per block; mean of block means ± SE across blocks. oMLX's drafter (MTP) is on by default for this model and was turned off for the main rows.
+
+| Measure (temperature 1.0) | Strata stock | Strata tuned release | oMLX, original checkpoint | oMLX, its own `oQ4e` checkpoint |
+|---|---:|---:|---:|---:|
+| Decode, short prompt (tok/s) | 42.5 ± 0.2 | 55.6 ± 1.0 | 36.4 ± 0.3 | 43.0 ± 0.2 |
+| Decode, 10k prompt (tok/s) | 40.0 ± 0.1 | 52.1 ± 0.6 | 34.5 ± 0.1 | 40.1 ± 0.2 |
+| Prefill at 10k (tok/s) | 767 ± 15 | 883 ± 10 | 639 ± 6 | 684 ± 2 |
+| Time to first token, 10k prompt (s) | 13.14 ± 0.26 | 11.40 ± 0.13 | 15.76 ± 0.15 | 14.72 ± 0.04 |
+
+The `oQ4e` column was measured in a later session the same day, alternating with the tuned release, which read higher in that session (57.8 ± 0.7 and 54.2 ± 0.5 tok/s decode, 922 ± 2 tok/s prefill). Compared within its own session, the tuned release is **1.5×** oMLX on the original checkpoint for decode (1.38× for prefill) and **1.33–1.35×** oMLX on `oQ4e` for decode and prefill. Stock Strata is 17 % faster than oMLX on the original checkpoint for decode, and about level with oMLX on `oQ4e` (42.5 against 43.0 tok/s at the short prompt, from different sessions).
+
+- **This is not a like-for-like kernel comparison.** Strata serves its own SQ-20 pack with hand-written Metal kernels; oMLX runs MLX on the original checkpoint or on its own `oQ4e` quantisation, which reads fewer bytes per token than SQ-20. The numbers say what each server does for the same chat request on this Mac, and nothing about which quantisation is more accurate.
+- With oMLX's drafter on: +7 % decode at the short prompt and −7 % at 10k on the original checkpoint; −2 % and −7 % on `oQ4e`.
+- Peak wired memory above idle: Strata 24.6–25.1 GB (with its KV cache allocated for 65,536 tokens), oMLX 28.4 GB on the original checkpoint and 24.1 GB on `oQ4e`.
+- A 20-item GPQA sanity pass at temperature 1.0 gave oMLX 16/20 (both checkpoints) and stock Strata 14/20; with 20 items and one pass that difference is not significant.
+- The Mac was not quiet during these blocks (browser, `corespotlightd`, compile jobs); block-to-block spread stayed small next to the differences between servers. One prompt per length, one reasoning level, one generation length. oMLX's continuous batching and its SSD prefix cache were not used. Later oMLX versions were not measured.
+
+### Upstream reports
+
+- **`Q8_ROW` unembed offset (latent):** draft PR [`#7505`](https://github.com/Niko1221/Strata/pull/7505) against Strata `main` (opened 2026-11-29), with the reproduction kit, the fix as a patch, and our run's full output in [tools/strata-q8row-check](../tools/strata-q8row-check/README.md). On `main` at `8db8753d5`, 26 of 26 expectations of the kit's check held; earlier runs of the same checks with our internal scripts passed on `main` and on `v0.2.21`. Not run: the DFlash 2 path (needs an M5 Max) and every non-Metal backend.
+- **Local-attention ring overwrite (patch 39):** upstream issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) and fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) by Grasseed are both still open as of 2026-11-29. Our validation of that PR on this Mac is in [this comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594); the PR has since gained a commit that hoists the ring index out of the attention loops, as our patch 39 does.
+- The kernel-speed patches themselves have not been proposed upstream yet (as of 2026-11-29).
