@@ -2,6 +2,27 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
+## v1.3.0+strata-0.2.24 (date to be set at release)
+
+**New: a patch series for Strata `v0.2.24`.** The 39 patches for `v0.2.21` are unchanged (same files under `patches/strata-0.2.21/`). From this release on, the build metadata names the newest Strata version the release has a series for, so it changes from `strata-0.2.21` to `strata-0.2.24`.
+
+Added:
+
+- **[patches/strata-0.2.24/](patches/strata-0.2.24/README.md): 41 patches for Strata `v0.2.24`** (`strata-inkling` `0.1.72`), with its own `apply.sh`. It is the 39 patches of the `v0.2.21` series carried over, plus two kept later:
+  - patch 40, `fable-024-q8row-wo-sconv-res`: the fused attention output projection for packs that store that matrix as `Q8_ROW` (the experimental 8-bit pack). Measured on the `v0.2.21` base with that pack: +1.03 ± 0.11 % short decode, +0.93 ± 0.40 % 10k decode. No path changes on SQ-20.
+  - patch 41, `neon-t8-001-last-visit-tail-trim`: the last layer visit of a prefill step runs only on the rows that are read again. Measured on the `v0.2.21` base: +3.18 ± 1.01 % 10k prefill on the 8-bit pack, +2.25 ± 0.06 % on SQ-20.
+- **Guards for upstream's newer code paths.** Where a patch would have replaced a path that is new since `v0.2.21` (the M5 Max mode with its int8 trunk and other kernels, FP8 K/V, candidate rows, tree and tap steps), the patch's author changed it so that upstream's path stays as it is. The series README lists them per patch.
+- **Checked** (2026-12-02, M3 Max, DSpark off, FP16 K/V, one slot): the series applies to a fresh clone of `v0.2.24` and builds; our correctness gate passed on SQ-20 and on the 8-bit pack, with prefill byte-identical to stock `v0.2.24`. Details in [docs/results.md](docs/results.md#the-patch-series-for-strata-v0224).
+- **Speed of the `v0.2.24` series:** <<TIMING TONIGHT>>
+- **Not checked for the `v0.2.24` series:** an M5 Max, FP8 K/V, DFlash 2, DSpark, more than one request slot, and the quality runs (GPQA, IFEval). The release checklist in the README asks for a quality run on a new base; this release does not have one.
+
+Changed:
+
+- **The ring bug is fixed upstream.** Issue [#7024](https://github.com/Niko1221/Strata/issues/7024) is closed and PR [#7098](https://github.com/Niko1221/Strata/pull/7098) by Grasseed is merged and part of Strata `v0.2.24`, including the hoisted ring index we suggested in our test report on that PR. The README's section on the bug says so, and patch 39 of the `v0.2.24` series is reduced to two host lines the merged PR does not cover. Patch 39 of the `v0.2.21` series is unchanged and still needed on `v0.2.21`.
+- The README says which series is for which Strata version and which one we recommend (<<TIMING TONIGHT>>), and its compatibility table has one row per series.
+- [CREDITS.md](CREDITS.md): the entry for Grasseed's PR says that it is merged.
+- [tools/strata-t8-pack](tools/strata-t8-pack/README.md): four sentences updated for the new series (the script is unchanged).
+
 ## v1.2.0+strata-0.2.21 (2026-12-02)
 
 **The 39 patches are unchanged from v1.0.0** (same series under `patches/strata-0.2.21/`, same Strata `v0.2.21` / `strata-inkling` `0.1.67` base). This release adds one tool and new measurements.
