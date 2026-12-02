@@ -1,0 +1,131 @@
+From 436bf96adb0ca697469f5b958331c4cd6459b41b Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 16:25:20 -0500
+Subject: [PATCH 07/41] metal: fuse the SF4 expert down projection with its
+ post-processing
+
+One threadgroup owns eight channels across all eight SF4 experts and
+also does the weighted sum, ShortConv and residual update. Saves a
+dispatch, a barrier and a 72 KiB intermediate per visit.
+Measured (M3 Max, vs. the previous patch): decode (10k context) +1.02%
+(SE 0.24).
+
+Candidate: astra-018-fused-sf4-down-post
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal | 34 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 20 +++++++++--
+ 2 files changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index 8b61a76dc..66617f215 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -2348,6 +2348,40 @@ kernel void ink_moe_gu_sf4(
+ }
+ 
+ // SF4 w2: 8 lanes/pair (32 pairs/TG -> grid.x = 36), 72 = 9*8 exact iters!
++// M=1: each group owns eight final channels across all eight routed ranks.
++kernel void ink_sf4_dn_post_m1(
++    device const uchar* s0 [[buffer(0)]], device const uchar* s1 [[buffer(1)]],
++    device const uchar* s2 [[buffer(2)]], device const uchar* s3 [[buffer(3)]],
++    device const InkExpertDev* experts [[buffer(4)]], device const int* ids [[buffer(5)]],
++    device const float* weights [[buffer(6)]], device const float* h_act [[buffer(7)]],
++    device const float4* taps [[buffer(8)]], device float* hist [[buffer(9)]],
++    device const int* slot_ids [[buffer(10)]], device float* residual [[buffer(11)]],
++    uint tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float weighted[8][8];
++    const uint rank = tid >> 5, pair = (tid >> 3) & 3u, lane = tid & 7u;
++    const InkExpertDev ed = experts[ids[rank]];
++    device const uchar* body = ink_sec4_ptr(ed.chunk_idx, s0, s1, s2, s3) + ed.body_off;
++    float a = 0.0f, b = 0.0f;
++    sf4_w2_pair_s<8>(body, ed.dn_off, int(tg*4 + pair), h_act, &rank, 1, int(lane), &a, &b);
++    const float v0 = moe_sum8(a), v1 = moe_sum8(b);
++    if (lane == 0) {
++        weighted[rank][pair*2] = v0 * weights[rank];
++        weighted[rank][pair*2+1] = v1 * weights[rank];
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid < 8) {
++        const uint c = tg * 8 + tid;
++        float cur = 0.0f;
++        for (int k = 0; k < 8; ++k) cur += weighted[k][tid];
++        device float* h = hist + size_t(slot_ids[0]) * 3 * 2304 + c;
++        const float h0 = h[0], h1 = h[2304], h2 = h[4608];
++        const float4 sw = taps[c];
++        const float y = (cur + h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w) * 0.4472135954999579f;
++        residual[c] += y;
++        h[0] = h1; h[2304] = h2; h[4608] = cur;
++    }
++}
++
+ kernel void ink_moe_dn_sf4(
+     device const uchar* sec4        [[buffer(0)]],
+     device const InkExpertDev* ex   [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 4e9b85845..10f5323eb 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -161,6 +161,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
+     mtl::Pipeline p_moe_plan, p_moe_gu, p_moe_dn, p_moe_gu_sk23, p_moe_dn_sk23, p_moe_red8;
+     mtl::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
++    mtl::Pipeline p_sf4_dn_post_m1;
+     mtl::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
+     mtl::Pipeline p_moe_gu_mm_sf4, p_moe_dn_mm_sf4, p_moe_gu_mm_mx8, p_moe_dn_mm_mx8, p_moe_gu_mm_gen, p_moe_dn_mm_gen;
+     int layer_homog_gu[24]{};
+@@ -343,6 +344,7 @@ struct InkMetalRunner {
+         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
+         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
+         p_moe_dn_sf4    = cx->pipeline(lib_codecs, "ink_moe_dn_sf4");
++        p_sf4_dn_post_m1 = cx->pipeline(lib_codecs, "ink_sf4_dn_post_m1");
+         p_moe_gu_sf4_shfl = cx->pipeline(lib_codecs, "ink_moe_gu_sf4_shfl");
+         p_moe_dn_sf4_shfl = cx->pipeline(lib_codecs, "ink_moe_dn_sf4_shfl");
+         p_gguf_row_dot_test = cx->pipeline(lib_codecs, "ink_gguf_row_dot_test");
+@@ -2411,6 +2413,9 @@ struct InkMetalRunner {
+                     }
+                 }
+                 const bool use_moe_mm = (M >= 48);
++                const bool rco_down = m5.active && !m5.exact && layer_all_rco_dn[ip];
++                const bool fuse_sf4_post = M == 1 && !is_tree && !save_ring && layer_homog_dn[ip] == 15 &&
++                                           !rco_down && !(m5.active && m5.use_fast_sf4_shfl);
+                 if (use_moe_mm) {
+                     {
+                         mtl::Dispatch d;
+@@ -2470,7 +2475,7 @@ struct InkMetalRunner {
+                                   mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                         ds.push_back(std::move(d));
+                     }
+-                    if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
++                    if (rco_down) {
+                         bool first = true;
+                         for (int ri = 0; ri < 6; ++ri) {
+                             if (!(layer_rco_dn_mask[ip] & (1u << ri))) continue;
+@@ -2484,6 +2489,15 @@ struct InkMetalRunner {
+                                       mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                             ds.push_back(std::move(d));
+                         }
++                    } else if (fuse_sf4_post) {
++                        mtl::Dispatch d;
++                        d.p = &p_sf4_dn_post_m1; d.grid[0] = 2304 / 8; d.tg[0] = 256;
++                        d.args = {mod->sec4_arg(0), mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3),
++                                  mtl::Arg::B(mod->expert_dev_buf, ex_off), mtl::Arg::B(b_topk_idx),
++                                  mtl::Arg::B(b_topk_w), mtl::Arg::B(b_moe_h),
++                                  mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvMlpOff) * 4),
++                                  mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_cur)};
++                        ds.push_back(std::move(d));
+                     } else {
+                         mtl::Dispatch d;
+                         if (layer_homog_dn[ip] == 15)      { d.p = (m5.active && m5.use_fast_sf4_shfl) ? &p_moe_dn_sf4_shfl : &p_moe_dn_sf4;  d.ind_off = 11 * sizeof(uint32_t); }
+@@ -2502,7 +2516,9 @@ struct InkMetalRunner {
+                         ds.push_back(std::move(d));
+                     }
+                 }
+-                if (is_tree) {
++                if (fuse_sf4_post) {
++                    // History and residual were already written by the down kernel.
++                } else if (is_tree) {
+                     {
+                         mtl::Dispatch d;
+                         d.p = &p_moe_red8; d.grid[0] = (uint32_t)M; d.grid[1] = 9; d.tg[0] = 256;

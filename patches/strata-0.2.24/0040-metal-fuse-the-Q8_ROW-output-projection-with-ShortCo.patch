@@ -1,0 +1,111 @@
+From 485c3b58f94a944b90f556d984baf6caf1ec9766 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:06:46 -0800
+Subject: [PATCH 40/41] metal: fuse the Q8_ROW output projection with ShortConv
+ and residual
+
+Packs that store wo_ud as Q8_ROW (our 8-bit trunk pack) do not take the
+BF16 fusion of patch 15. Add its Q8_ROW twin: output projection,
+ShortConv tap, residual add or block save and history shift in one
+dispatch per visit. Nothing changes for a BF16 wo_ud (SQ-20).
+Measured on Strata v0.2.21 (M3 Max, SQ-20-T8-U6 pack, vs. the previous
+patch): decode (128-token context) +1.03% (SE 0.11), decode (10k
+context) +0.93% (SE 0.40).
+
+Candidate: fable-024-q8row-wo-sconv-res
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal | 36 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 10 +++---
+ 2 files changed, 42 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index 83519fc34..9c40cd559 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -269,6 +269,42 @@ kernel void ink_bf16_wo_sconv_res_m1(
+     }
+ }
+ 
++// Q8_ROW twin of ink_bf16_wo_sconv_res_m1: one output row per SIMD group with the per-lane sums of ink_linear_q8row_mv1
++// (the same four dots per iteration, in the same order, then simd_sum times the row's scale), then the ShortConv tap, the
++// residual add (or block save) and the history shift of that channel. N must be the tensor's stored row count.
++kernel void ink_q8row_wo_sconv_res_m1(
++    device const uchar* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device const float4* taps [[buffer(2)]], device float* hist [[buffer(3)]],
++    device const int* slot_ids [[buffer(4)]], device float* cur_buf [[buffer(5)]],
++    device float* block_dst [[buffer(6)]], constant int& N [[buffer(7)]], constant int& K [[buffer(8)]],
++    constant int& save_block [[buffer(9)]], uint tid [[thread_position_in_grid]]) {
++    const uint lane = tid & 31;
++    const int row = int(tid >> 5);
++    if (row >= N) return;
++    device const char4* q = (device const char4*)(W + (size_t)N * 4 + (size_t)row * K);
++    device const float4* x = (device const float4*)X;
++    const int K16 = K >> 4;
++    float a = 0.0f;
++    for (int k = int(lane); k < K16; k += 32) {
++        const int k4 = k * 4;
++        a += dot(float4(q[k4]), x[k4]) + dot(float4(q[k4 + 1]), x[k4 + 1]) + dot(float4(q[k4 + 2]), x[k4 + 2]) + dot(float4(q[k4 + 3]), x[k4 + 3]);
++    }
++    const float cur = simd_sum(a) * ((device const float*)W)[row];
++    if (lane == 0) {
++        device float* h = hist + size_t(slot_ids[0]) * 3 * N + row;
++        const float h0 = h[0], h1 = h[N], h2 = h[2 * N];
++        const float4 sw = taps[row];
++        const float y = (cur + h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w) * 0.4472135954999579f;
++        if (save_block) {
++            block_dst[row] = cur_buf[row];
++            cur_buf[row] = y;
++        } else {
++            cur_buf[row] += y;
++        }
++        h[0] = h1; h[N] = h2; h[2 * N] = cur;
++    }
++}
++
+ // --- BF16 GEMV for M==1 (32 rows/TG = 4 rows/SG, vectorized 16-byte ushort4x2 loads for peak M5 Max BW!)
+ kernel void ink_linear_bf16_mv1(
+     device const ushort* W [[buffer(0)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index b2ac9fc78..7b9701cd4 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -154,7 +154,7 @@ struct InkMetalRunner {
+     // Pipelines
+     mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
+     mtl::Pipeline p_bf16_one_row;
+-    mtl::Pipeline p_bf16_wo_sconv_res_m1;
++    mtl::Pipeline p_bf16_wo_sconv_res_m1, p_q8row_wo_sconv_res_m1;
+     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+     mtl::Pipeline p_linear_exact_bf16, p_ctrl_gf_exact_bf16;
+@@ -330,6 +330,7 @@ struct InkMetalRunner {
+         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
+         p_bf16_one_row = cx->pipeline(lib_codecs, "ink_bf16_one_row");
+         p_bf16_wo_sconv_res_m1 = cx->pipeline(lib_codecs, "ink_bf16_wo_sconv_res_m1");
++        p_q8row_wo_sconv_res_m1 = cx->pipeline(lib_codecs, "ink_q8row_wo_sconv_res_m1");
+         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
+         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
+         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
+@@ -2248,8 +2249,9 @@ struct InkMetalRunner {
+             // Single token: each output row's SIMD group also applies that channel's ShortConv and residual, in one dispatch.
+             // Not in an M5 Max mode: its int8 trunk has its own Wo kernels below, and the one-row layout is not measured there.
+             const auto& wo_ti = mod->man.get(p + ".attn.wo_ud.weight");
+-            const bool fuse_wo = !m5.active && !(use_mpp && use_mpp_trunk_i8) && M == 1 && !is_tree && !save_ring &&
+-                                 wo_ti.fmt == FMT_BF16 && wo_ti.rows() == D && wo_ti.cols() % 8 == 0;
++            const bool fuse_wo_q8 = wo_ti.fmt == FMT_Q8ROW && wo_ti.cols() % 16 == 0;
++            const bool fuse_wo = !m5.active && !(use_mpp && use_mpp_trunk_i8) && M == 1 && !is_tree && !save_ring && wo_ti.rows() == D &&
++                                 ((wo_ti.fmt == FMT_BF16 && wo_ti.cols() % 8 == 0) || fuse_wo_q8);
+             if (fuse_wo) {
+                 // pushed below, once is_blk is known
+             } else if (use_mpp && use_mpp_trunk_i8) {
+@@ -2271,7 +2273,7 @@ struct InkMetalRunner {
+             if (fuse_wo) {
+                 int sb_i = is_blk ? 1 : 0;
+                 mtl::Dispatch d;
+-                d.p = &p_bf16_wo_sconv_res_m1;
++                d.p = fuse_wo_q8 ? &p_q8row_wo_sconv_res_m1 : &p_bf16_wo_sconv_res_m1;
+                 d.grid[0] = (uint32_t)((D + 7) / 8); d.tg[0] = 256;
+                 d.args = {mod->tw(p + ".attn.wo_ud.weight"), mtl::Arg::B(b_attn_out),
+                           mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvAttnOff) * 4),

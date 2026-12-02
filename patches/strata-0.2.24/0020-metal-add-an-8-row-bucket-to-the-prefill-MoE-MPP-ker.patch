@@ -1,0 +1,196 @@
+From 092a4f78bf29120b493197b7d8833cfb320ab778 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 03:26:19 -0500
+Subject: [PATCH 20/41] metal: add an 8-row bucket to the prefill MoE MPP
+ kernels
+
+Experts with 1 to 8 remaining rows run an 8-row matmul instead of a
+zero-padded 16-row one, halving wasted FLOPs on those tiles. Results are
+identical.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +2.96% (SE
+0.18). Also decode (10k context) -0.64% (SE 0.19).
+
+Candidate: neon-006-moe-8row-bucket
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 29 +++++++++++++++----
+ engine/src/inkling2/metal/ink_metal_runner.h  | 18 ++++++------
+ 2 files changed, 32 insertions(+), 15 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 53842e0b7..a7d24c8de 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -424,6 +424,7 @@ kernel void ink_mpp_moe_plan(
+     device int4* tiles_32      [[buffer(7)]],  // [n32]  = (e, row0, valid_rows, 0)
+     device int4* tiles_16      [[buffer(8)]],  // [n16]  = (e, row0, valid_rows, 0)
+     device uint* meta          [[buffer(9)]],  // indirect dispatch args (24 uints)
++    device int4* tiles_8       [[buffer(10)]], // [n8]   = (e, row0, valid_rows, 0)
+     uint e    [[thread_index_in_threadgroup]],
+     uint lane [[thread_index_in_simdgroup]],
+     uint sg   [[simdgroup_index_in_threadgroup]]) {
+@@ -432,6 +433,7 @@ kernel void ink_mpp_moe_plan(
+     threadgroup int sg_64[4];
+     threadgroup int sg_32[4];
+     threadgroup int sg_16[4];
++    threadgroup int sg_8[4];
+ 
+     threadgroup atomic_uint count[128];
+     atomic_store_explicit(&count[e], 0u, memory_order_relaxed);
+@@ -443,8 +445,8 @@ kernel void ink_mpp_moe_plan(
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+     const int c = int(atomic_load_explicit(&count[e], memory_order_relaxed));
+ 
+-    // Exact 4-bucket binary tile decomposition (128 / 64 / 32 / 16): <= 15 wasted rows/expert (<4.5% waste at P=1024!)
+-    int n128 = 0, n64 = 0, n32 = 0, n16 = 0;
++    // 5-bucket binary tile decomposition (128 / 64 / 32 / 16 / 8): <= 7 wasted rows for 1..8 remainders!
++    int n128 = 0, n64 = 0, n32 = 0, n16 = 0, n8 = 0;
+     if (c > 0) {
+         int rem = c;
+         if (allow_128) {
+@@ -462,34 +464,39 @@ kernel void ink_mpp_moe_plan(
+             rem &= 31;
+             if (rem > 16) { ++n32; rem = 0; }
+         }
+-        if (rem > 0) {
++        if (rem > 8) {
+             n16 = 1;
++        } else if (rem > 0) {
++            n8 = 1;
+         }
+     }
+-    const int rows = n128 * 128 + n64 * 64 + n32 * 32 + n16 * 16;
++    const int rows = n128 * 128 + n64 * 64 + n32 * 32 + n16 * 16 + n8 * 8;
+ 
+     const int ex_r   = simd_prefix_exclusive_sum(rows);
+     const int ex_128 = simd_prefix_exclusive_sum(n128);
+     const int ex_64  = simd_prefix_exclusive_sum(n64);
+     const int ex_32  = simd_prefix_exclusive_sum(n32);
+     const int ex_16  = simd_prefix_exclusive_sum(n16);
++    const int ex_8   = simd_prefix_exclusive_sum(n8);
+     if (lane == 31) {
+         sg_r[sg]   = ex_r + rows;
+         sg_128[sg] = ex_128 + n128;
+         sg_64[sg]  = ex_64 + n64;
+         sg_32[sg]  = ex_32 + n32;
+         sg_16[sg]  = ex_16 + n16;
++        sg_8[sg]   = ex_8 + n8;
+     }
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+-    int br = 0, b128 = 0, b64 = 0, b32 = 0, b16 = 0;
++    int br = 0, b128 = 0, b64 = 0, b32 = 0, b16 = 0, b8 = 0;
+     for (uint w = 0; w < sg; ++w) {
+-        br += sg_r[w]; b128 += sg_128[w]; b64 += sg_64[w]; b32 += sg_32[w]; b16 += sg_16[w];
++        br += sg_r[w]; b128 += sg_128[w]; b64 += sg_64[w]; b32 += sg_32[w]; b16 += sg_16[w]; b8 += sg_8[w];
+     }
+     const int roff = br + ex_r;
+     const int o128 = b128 + ex_128;
+     const int o64  = b64 + ex_64;
+     const int o32  = b32 + ex_32;
+     const int o16  = b16 + ex_16;
++    const int o8   = b8 + ex_8;
+ 
+     int cur_r = roff, rem_c = c;
+     for (int j = 0; j < n128; ++j) {
+@@ -512,6 +519,11 @@ kernel void ink_mpp_moe_plan(
+         tiles_16[o16 + j] = int4(int(e), cur_r, v, 0);
+         cur_r += 16; rem_c -= v;
+     }
++    for (int j = 0; j < n8; ++j) {
++        const int v = min(8, rem_c);
++        tiles_8[o8 + j] = int4(int(e), cur_r, v, 0);
++        cur_r += 8; rem_c -= v;
++    }
+ 
+     for (int r = 0; r < rows; ++r) srt_pair[roff + r] = -1;
+     if (c > 0) {
+@@ -529,6 +541,7 @@ kernel void ink_mpp_moe_plan(
+         const uint t64  = uint(o64 + n64);
+         const uint t32  = uint(o32 + n32);
+         const uint t16  = uint(o16 + n16);
++        const uint t8   = uint(o8 + n8);
+         const uint tot_rows = uint(roff + rows);
+         meta[0] = t128; meta[1] = t64; meta[2] = t32; meta[3] = tot_rows;
+         // [4..6] gather: (tot_rows, 1, 1)
+@@ -542,6 +555,8 @@ kernel void ink_mpp_moe_plan(
+         // [16..18] dir_16 (L2-swizzled!): (t16, 36, 1)
+         meta[16] = t16; meta[17] = 36u; meta[18] = 1u;
+         meta[19] = t16;
++        // [20..22] dir_8 (L2-swizzled!): (t8, 36, 1)
++        meta[20] = t8; meta[21] = 36u; meta[22] = 1u;
+     }
+ }
+ 
+@@ -797,6 +812,8 @@ kernel void ink_mpp_moe_dn_dir(
+ }
+ 
+ #define INK_MPP_DIR_SET(CNAME, CODE) \
++    template [[host_name("ink_mpp_moe_gu_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_gu_dir<CODE, 8, 1>)  ink_mpp_moe_gu_dir<CODE, 8, 1>; \
++    template [[host_name("ink_mpp_moe_dn_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_dn_dir<CODE, 8, 1>)  ink_mpp_moe_dn_dir<CODE, 8, 1>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 16, 1>) ink_mpp_moe_gu_dir<CODE, 16, 1>; \
+     template [[host_name("ink_mpp_moe_dn_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 16, 1>) ink_mpp_moe_dn_dir<CODE, 16, 1>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 32, 1>) ink_mpp_moe_gu_dir<CODE, 32, 1>; \
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 1c94fb288..eb9d92b63 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -138,8 +138,8 @@ struct InkMetalRunner {
+     mtl::Pipeline p_mpp_mv1_i8, p_mpp_mv_i8;
+     mtl::Pipeline p_mpp_split_qrsg, p_mpp_split_kv, p_mpp_ctrl_fuse_gf;
+     mtl::Pipeline p_mpp_moe_plan, p_mpp_moe_plan_v2, p_mpp_moe_gather;
+-    // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128]
+-    mtl::Pipeline p_mpp_moe_gu_dir[3][4], p_mpp_moe_dn_dir[3][4];
++    // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=16, 1=32, 2=64, 3=128, 4=8]
++    mtl::Pipeline p_mpp_moe_gu_dir[3][5], p_mpp_moe_dn_dir[3][5];
+     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=8, 1=16, 2=32, 3=64, 4=128]
+     mtl::Pipeline p_mpp_moe_gu_dbuf[3][5], p_mpp_moe_dn_dbuf[3][5];
+     mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf_v2;
+@@ -823,10 +823,10 @@ struct InkMetalRunner {
+             p_mpp_moe_plan_v2    = cx->pipeline(lib_mpp, "ink_mpp_moe_plan_v2");
+             p_mpp_moe_gather     = cx->pipeline(lib_mpp, "ink_mpp_moe_gather");
+             const char* ctags[3] = {"sf4", "mx8", "gen"};
+-            const char* btags[4] = {"16", "32", "64", "128"};
++            const char* btags[5] = {"16", "32", "64", "128", "8"};
+             const char* btags5[5] = {"8", "16", "32", "64", "128"};
+             for (int ci = 0; ci < 3; ++ci) {
+-                for (int bi = 0; bi < 4; ++bi) {
++                for (int bi = 0; bi < 5; ++bi) {
+                     p_mpp_moe_gu_dir[ci][bi] = cx->pipeline(lib_mpp, std::string("ink_mpp_moe_gu_") + ctags[ci] + "_" + btags[bi]);
+                     p_mpp_moe_dn_dir[ci][bi] = cx->pipeline(lib_mpp, std::string("ink_mpp_moe_dn_") + ctags[ci] + "_" + btags[bi]);
+                 }
+@@ -2414,7 +2414,7 @@ struct InkMetalRunner {
+                               mtl::Arg::B(b_mpp_srt_pair), mtl::Arg::B(b_mpp_pair_pos),
+                               mtl::Arg::B(b_mpp_tiles_128), mtl::Arg::B(b_mpp_tiles_64),
+                               mtl::Arg::B(b_mpp_tiles_32), mtl::Arg::B(b_mpp_tiles_16),
+-                              mtl::Arg::B(b_mpp_meta)};
++                              mtl::Arg::B(b_mpp_meta), mtl::Arg::B(b_mpp_tiles_8)};
+                     ds.push_back(std::move(d));
+                 }
+                 {
+@@ -2461,10 +2461,10 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d16));
+                 }
+-                if (allow_8) {
++                if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+                     d8.barrier = false;
+-                    d8.p = &p_mpp_moe_gu_dbuf[gu_ci][0]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
++                    d8.p = use_dbuf ? &p_mpp_moe_gu_dbuf[gu_ci][0] : &p_mpp_moe_gu_dir[gu_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_xs), mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_tiles_8),
+                                mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+@@ -2506,10 +2506,10 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d16));
+                 }
+-                if (allow_8) {
++                if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+                     d8.barrier = false;
+-                    d8.p = &p_mpp_moe_dn_dbuf[dn_ci][0]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
++                    d8.p = use_dbuf ? &p_mpp_moe_dn_dbuf[dn_ci][0] : &p_mpp_moe_dn_dir[dn_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_tiles_8),
+                                mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};

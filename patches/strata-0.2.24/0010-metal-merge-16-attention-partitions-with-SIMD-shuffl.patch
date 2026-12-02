@@ -1,0 +1,47 @@
+From 4141e56153899183701449f386e556aedd2449a9 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 18:42:48 -0500
+Subject: [PATCH 10/41] metal: merge 16 attention partitions with SIMD shuffles
+
+In the 16-way reducer, lanes load distinct partition statistics and
+compute weights in parallel; the denominator uses simd_sum. Numerator
+FMAs stay in order.
+Measured (M3 Max, vs. the previous patch): decode (10k context) +0.39%
+(SE 0.12).
+
+Candidate: astra-026-simd-attn-part-merge
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index c20b4dfe8..960ae16a1 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -1245,6 +1245,24 @@ kernel void ink_relpos_gqa_splitk_reduce(
+     const int m = int(tgp.x), h = int(tgp.y);
+     const size_t base = ((size_t)m * INK_NH + h) * S_PARTS;
+ 
++    if (S_PARTS == 16) {
++        // The partition statistics are common to all 128 output channels.
++        const uint lane = tid & 31u;
++        const float sink = sinks_buf[(size_t)m * INK_NH + h];
++        const float2 ml = lane < 16 ? ((device const float2*)part_ml)[base + lane] : float2(sink, 0.0f);
++        const float gmax = simd_max(max(sink, ml.x));
++        const bool valid = lane < 16 && ml.y > 0.0f && ml.x > -1e29f;
++        const float w = valid ? exp(ml.x - gmax) : 0.0f;
++        const float denom = simd_sum(valid ? ml.y * w : 0.0f) + exp(sink - gmax);
++        float acc = 0.0f;
++        for (ushort sp = 0; sp < 16; ++sp) {
++            const float scale = simd_shuffle(w, sp);
++            if (scale != 0.0f) acc = fma(part_o[(base+sp)*INK_HD+tid], scale, acc);
++        }
++        const size_t off = ((size_t)m * INK_NH + h) * INK_HD + tid;
++        attn_out[off] = (acc / denom) * (1.0f / (1.0f + exp(-gate_buf[off])));
++        return;
++    }
+     float gm = sinks_buf[(size_t)m * INK_NH + h];
+     for (int sp = 0; sp < S_PARTS; ++sp) {
+         const float pm = part_ml[(base + sp) * 2 + 0];

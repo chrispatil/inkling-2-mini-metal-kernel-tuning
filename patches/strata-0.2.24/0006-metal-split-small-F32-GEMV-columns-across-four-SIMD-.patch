@@ -1,0 +1,77 @@
+From cf2edf6d820bd7fb56a9b8687f6dff4581e819a5 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 15:38:12 -0500
+Subject: [PATCH 06/41] metal: split small F32 GEMV columns across four SIMD
+ groups (M=1)
+
+Router and controller-down GEMVs use one threadgroup per row, four SIMD
+groups splitting the columns. The four-way sum changes the FP32 order.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++2.51% (SE 0.08), decode (10k context) +2.88% (SE 0.20).
+
+Candidate: astra-013r-coop-f32-small-gemv
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal  | 18 ++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h   |  4 ++++
+ 2 files changed, 22 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index e4f057c6f..8b61a76dc 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -1224,6 +1224,24 @@ kernel void ink_linear_f32(
+     }
+ }
+ 
++// Four SIMD groups cooperate on one long F32 row instead of computing
++// four rows independently in a small grid.
++kernel void ink_f32_coop_row(
++    device const float* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]], constant int& K [[buffer(4)]],
++    constant int& M [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float partial[4];
++    device const float4* w = (device const float4*)(W + size_t(row) * K);
++    device const float4* x = (device const float4*)X;
++    float a = 0.0f;
++    for (int k = int(tid); k < K/4; k += 128) a += dot(w[k], x[k]);
++    const float p = simd_sum(a);
++    if ((tid & 31) == 0) partial[tid >> 5] = p;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) Y[row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
++}
++
+ // --- Exact FP32 simdgroup_float8x8 Tiled GEMM (BM=32, BN=32, BK=16, 4 SGs = 128 threads, ZERO FP16 truncation!)
+ // Used for MoE router at M >= 64 -> ~70x faster than serial ink_linear_f32 with exact FP32 routing!
+ kernel void ink_linear_f32_exact_mm(
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 7a848f271..4e9b85845 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -180,6 +180,7 @@ struct InkMetalRunner {
+     std::string ops_src_text;
+     mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_softcap, p_argmax_rows;
+ 
++    mtl::Pipeline p_f32_coop_row;
+     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
+     mtl::Pipeline p_dsp_qk_rope, p_dsp_attn, p_dsp_swiglu;
+     mtl::Pipeline p_dsp_mjoint_bf16, p_dsp_mjoint_q8, p_dsp_mjoint_tree_bf16, p_dsp_mjoint_tree_q8, p_dsp_mrnn, p_dsp_mrnn_tree, p_dsp_add_bias;
+@@ -329,6 +330,7 @@ struct InkMetalRunner {
+         p_unemb_argmax_m_bf16 = cx->pipeline(lib_codecs, "ink_unembed_argmax_m_bf16");
+         p_unemb_argmax_m_sk6  = cx->pipeline(lib_codecs, "ink_unembed_argmax_m_sk6");
+         p_argmax_part_m       = cx->pipeline(lib_codecs, "ink_argmax_part_reduce_m");
++        p_f32_coop_row = cx->pipeline(lib_codecs, "ink_f32_coop_row");
+         for (int f : {2, 3, 4, 5, 6, 8}) {
+             p_lin_sk[f] = cx->pipeline(lib_codecs, "ink_linear_sk_mv_" + std::to_string(f));
+         }
+@@ -1208,6 +1210,8 @@ struct InkMetalRunner {
+                 d.grid[0] = (uint32_t)((N + 31) / 32);
+                 d.grid[1] = (uint32_t)((M + 31) / 32);
+                 d.tg[0] = 128;
++            } else if (M == 1 && N <= 128 && K >= 1024 && (K % 4 == 0)) {
++                d.p = &p_f32_coop_row; d.grid[0] = (uint32_t)N; d.tg[0] = 128;
+             } else {
+                 d.p = &p_lin_f32;
+                 d.grid[0] = (uint32_t)((N + 3) / 4);

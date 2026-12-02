@@ -1,0 +1,83 @@
+From bf683030e0d8a75ba55861537d417990c24cc229 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 01:11:19 -0500
+Subject: [PATCH 03/41] metal: give each BF16 trunk output row to one SIMD
+ group (M=1)
+
+One SIMD group per output row instead of four gives four times as many
+independent groups. Only single-row matrices with K % 8 == 0 and N <
+32768 change.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++0.93% (SE 0.11), decode (10k context) +0.85% (SE 0.11).
+
+Candidate: astra-012-bf16-one-row-per-simd
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal | 19 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  |  8 +++++++-
+ 2 files changed, 26 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index a3aff411a..e4f057c6f 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -217,6 +217,25 @@ static inline void sk_w8(device const uchar* pl, int j, thread float4& w0, threa
+ // 3. Dense Trunk & DSpark Linear Kernels (BF16, Q8_ROW, F32, S_K)
+ // ============================================================================
+ 
++// One row per SIMD group for small-output, single-row GEMVs. Keep the
++// two float4 dots per lane iteration in the same order as the four-row kernel.
++kernel void ink_bf16_one_row(
++    device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]], constant int& K [[buffer(4)]],
++    constant int& M [[buffer(5)]], uint tid [[thread_position_in_grid]]) {
++    const uint lane = tid & 31;
++    const int row = int(tid >> 5);
++    if (row >= N) return;
++    device const ushort4* w = (device const ushort4*)(W + size_t(row) * K);
++    device const float4* x = (device const float4*)X;
++    float a = 0.0f;
++    for (int k = int(lane); k < K / 8; k += 32) {
++        a += dot(bf16x4_to_f32(w[2*k]), x[2*k]) + dot(bf16x4_to_f32(w[2*k+1]), x[2*k+1]);
++    }
++    const float v = simd_sum(a);
++    if (lane == 0) Y[row] = v;
++}
++
+ // --- BF16 GEMV for M==1 (32 rows/TG = 4 rows/SG, vectorized 16-byte ushort4x2 loads for peak M5 Max BW!)
+ kernel void ink_linear_bf16_mv1(
+     device const ushort* W [[buffer(0)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 2b8e8fc65..0c57b9341 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -152,6 +152,7 @@ struct InkMetalRunner {
+ 
+     // Pipelines
+     mtl::Pipeline p_lin_bf16_mv1, p_lin_bf16_mv, p_lin_bf16_mm8, p_lin_bf16_mm;
++    mtl::Pipeline p_bf16_one_row;
+     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
+@@ -308,6 +309,7 @@ struct InkMetalRunner {
+ 
+         // Create pipelines
+         p_lin_bf16_mv1 = cx->pipeline(lib_codecs, "ink_linear_bf16_mv1");
++        p_bf16_one_row = cx->pipeline(lib_codecs, "ink_bf16_one_row");
+         p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
+         p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
+         p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
+@@ -1149,7 +1151,11 @@ struct InkMetalRunner {
+         mtl::Dispatch d;
+         d.barrier = barrier;
+         if (ti.fmt == FMT_BF16) {
+-            if (M == 1) {
++            if (!m5.active && M == 1 && N < 32768 && K % 8 == 0) {
++                d.p = &p_bf16_one_row;
++                d.grid[0] = (uint32_t)((N + 7) / 8);
++                d.tg[0] = 256;
++            } else if (M == 1) {
+                 d.p = &p_lin_bf16_mv1;
+                 d.grid[0] = (uint32_t)((N + 31) / 32);
+                 d.tg[0] = 256;

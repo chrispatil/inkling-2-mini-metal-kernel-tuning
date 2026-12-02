@@ -1,0 +1,158 @@
+From fe72ebe314590e741805f78dff36550be8feec94 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 02:45:25 -0500
+Subject: [PATCH 19/41] metal: skip masked relative-position work in far
+ global-attn blocks
+
+Precompute the clamped relative bias once per row and skip the loads,
+dots and masks for K-blocks beyond the relative extent (about 80% of
+global blocks). Same FP32 arithmetic.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.77% (SE
+0.03).
+
+Candidate: neon-004-mpp-attn-far-relpos-fastpath
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 81 +++++++++++++------
+ 1 file changed, 58 insertions(+), 23 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 7029ebddc..53842e0b7 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -886,6 +886,7 @@ kernel void ink_mpp_relpos_gqa_pf(
+     threadgroup half sP[32 * 64];     // 4 KB
+     threadgroup half sR[32 * 16];     // 1 KB
+     threadgroup float sm[32], sl[32], sc[32];
++    threadgroup atomic_uint any_rescale;
+     threadgroup float* sF = reinterpret_cast<threadgroup float*>(sKV);
+ 
+     const int q0 = int(tgp.x) * 32;
+@@ -924,6 +925,19 @@ kernel void ink_mpp_relpos_gqa_pf(
+         if (accO.is_valid_element(i)) accO[i] = 0.0f;
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
++    // Precompute constant clamped relative-position bias for far global blocks (dist == A.rel_extent)
++    float rb_far = 0.0f;
++    if (!A.is_swa) {
++        const int r0_idx = int(tid >> 2);
++        const float4 rf0 = float4(*((threadgroup half4*)(sR + r0_idx * 16 + 0)));
++        const float4 rf1 = float4(*((threadgroup half4*)(sR + r0_idx * 16 + 4)));
++        const float4 rf2 = float4(*((threadgroup half4*)(sR + r0_idx * 16 + 8)));
++        const float4 rf3 = float4(*((threadgroup half4*)(sR + r0_idx * 16 + 12)));
++        device const half4* rp_far = (device const half4*)(rel_proj_t + (size_t)A.rel_extent * 16);
++        rb_far = dot(rf0, float4(rp_far[0])) + dot(rf1, float4(rp_far[1]))
++               + dot(rf2, float4(rp_far[2])) + dot(rf3, float4(rp_far[3]));
++    }
++
+     const int k_min = A.is_swa ? max(0, qpos0 - A.swa_win + 1) : 0;
+     const int k_max = qpos0 + q_valid;  // exclusive
+     const size_t slot_kv_base = (size_t)A.slot * A.kv_stride;
+@@ -953,6 +967,7 @@ kernel void ink_mpp_relpos_gqa_pf(
+         opQK.run(tQ, tKV, accS);
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+         accS.store(tS);
++        if (tid == 0u) atomic_store_explicit(&any_rescale, 0u, memory_order_relaxed);
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+         // 3. Add RelPos bias + Causal/SWA mask + Deferred-Sink Online Softmax -> sP[32, 64]
+@@ -960,42 +975,61 @@ kernel void ink_mpp_relpos_gqa_pf(
+         {
+             const int r = int(tid >> 2);
+             const int lane4 = int(tid & 3u);
+-            const int qpos = qpos0 + r;
+             const bool r_ok = (r < q_valid);
+-            const half4 r0 = *((threadgroup half4*)(sR + r * 16 + 0));
+-            const half4 r1 = *((threadgroup half4*)(sR + r * 16 + 4));
+-            const half4 r2 = *((threadgroup half4*)(sR + r * 16 + 8));
+-            const half4 r3 = *((threadgroup half4*)(sR + r * 16 + 12));
+-            const float4 rf0 = float4(r0), rf1 = float4(r1), rf2 = float4(r2), rf3 = float4(r3);
+ 
+             float vals[16];
+             float mx = -INFINITY;
+-            for (int e = 0; e < 16; ++e) {
+-                const int j = lane4 * 16 + e;
+-                const int kpos = k0 + j;
+-                float x = -INFINITY;
+-                if (r_ok && kpos <= qpos && (!A.is_swa || (qpos - kpos) < A.swa_win)) {
+-                    const int dist = min(qpos - kpos, A.rel_extent);
+-                    device const half4* rp = (device const half4*)(rel_proj_t + (size_t)dist * 16);
+-                    const float rb = dot(rf0, float4(rp[0])) + dot(rf1, float4(rp[1]))
+-                                   + dot(rf2, float4(rp[2])) + dot(rf3, float4(rp[3]));
+-                    x = sF[r * 64 + j] + rb;
++            if (!A.is_swa && (k0 + 63 <= qpos0 - A.rel_extent)) {
++                // Fast far-block path: all 32x64 (qpos, kpos) pairs have kpos <= qpos and dist == A.rel_extent!
++                if (r_ok) {
++                    threadgroup const float4* sf4 = (threadgroup const float4*)(sF + r * 64 + lane4 * 16);
++                    const float4 v0 = sf4[0] + rb_far;
++                    const float4 v1 = sf4[1] + rb_far;
++                    const float4 v2 = sf4[2] + rb_far;
++                    const float4 v3 = sf4[3] + rb_far;
++                    vals[0]  = v0.x; vals[1]  = v0.y; vals[2]  = v0.z; vals[3]  = v0.w;
++                    vals[4]  = v1.x; vals[5]  = v1.y; vals[6]  = v1.z; vals[7]  = v1.w;
++                    vals[8]  = v2.x; vals[9]  = v2.y; vals[10] = v2.z; vals[11] = v2.w;
++                    vals[12] = v3.x; vals[13] = v3.y; vals[14] = v3.z; vals[15] = v3.w;
++                    const float4 vm = max(max(v0, v1), max(v2, v3));
++                    mx = max(max(vm.x, vm.y), max(vm.z, vm.w));
++                } else {
++                    for (int e = 0; e < 16; ++e) vals[e] = -INFINITY;
++                }
++            } else {
++                const int qpos = qpos0 + r;
++                const half4 r0 = *((threadgroup half4*)(sR + r * 16 + 0));
++                const half4 r1 = *((threadgroup half4*)(sR + r * 16 + 4));
++                const half4 r2 = *((threadgroup half4*)(sR + r * 16 + 8));
++                const half4 r3 = *((threadgroup half4*)(sR + r * 16 + 12));
++                const float4 rf0 = float4(r0), rf1 = float4(r1), rf2 = float4(r2), rf3 = float4(r3);
++                for (int e = 0; e < 16; ++e) {
++                    const int j = lane4 * 16 + e;
++                    const int kpos = k0 + j;
++                    float x = -INFINITY;
++                    if (r_ok && kpos <= qpos && (!A.is_swa || (qpos - kpos) < A.swa_win)) {
++                        const int dist = min(qpos - kpos, A.rel_extent);
++                        device const half4* rp = (device const half4*)(rel_proj_t + (size_t)dist * 16);
++                        const float rb = dot(rf0, float4(rp[0])) + dot(rf1, float4(rp[1]))
++                                       + dot(rf2, float4(rp[2])) + dot(rf3, float4(rp[3]));
++                        x = sF[r * 64 + j] + rb;
++                    }
++                    vals[e] = x;
++                    mx = max(mx, x);
+                 }
+-                vals[e] = x;
+-                mx = max(mx, x);
+             }
+             mx = max(mx, simd_shuffle_xor(mx, ushort(1)));
+             mx = max(mx, simd_shuffle_xor(mx, ushort(2)));
+ 
+             const float m_old = sm[r];
+             const float mn = max(m_old, mx);
+-            const float corr = (m_old == -INFINITY) ? 0.0f : exp(m_old - mn);
++            const float corr = (m_old == -INFINITY) ? 0.0f : ((m_old == mn) ? 1.0f : exp(m_old - mn));
+             float ps = 0.0f;
++            threadgroup half* sp_row = sP + r * 64 + lane4 * 16;
+             for (int e = 0; e < 16; ++e) {
+-                const int j = lane4 * 16 + e;
+                 const float p = (vals[e] > -1e29f) ? exp(vals[e] - mn) : 0.0f;
+                 ps += p;
+-                sP[r * 64 + j] = half(p);
++                sp_row[e] = half(p);
+             }
+             ps += simd_shuffle_xor(ps, ushort(1));
+             ps += simd_shuffle_xor(ps, ushort(2));
+@@ -1003,12 +1037,13 @@ kernel void ink_mpp_relpos_gqa_pf(
+                 sm[r] = mn;
+                 sl[r] = sl[r] * corr + ps;
+                 sc[r] = corr;
++                if (corr != 1.0f) atomic_store_explicit(&any_rescale, 1u, memory_order_relaxed);
+             }
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+-        // 4. Rescale accO if not first block
+-        if (k0 > k_min) {
++        // 4. Rescale accO if not first block and at least one row updated its running max
++        if (k0 > k_min && atomic_load_explicit(&any_rescale, memory_order_relaxed) != 0u) {
+             for (uint16_t i = 0; i < accO.get_capacity(); ++i) {
+                 if (accO.is_valid_element(i)) {
+                     const int row = accO.get_multidimensional_index(i)[1];

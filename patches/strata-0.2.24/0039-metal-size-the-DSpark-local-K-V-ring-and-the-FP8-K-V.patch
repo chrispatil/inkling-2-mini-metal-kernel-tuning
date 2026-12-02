@@ -1,0 +1,58 @@
+From 653e916f6031f3a815cd067be39a02351ec7f3e3 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 11:09:06 -0500
+Subject: [PATCH 39/41] metal: size the DSpark local K/V ring and the FP8 K/V
+ memory budget
+
+What is left of our ring fix on v0.2.24. Upstream's PR #7098 (by
+Grasseed, issue #7024) now sizes the model's local K/V ring and indexes
+it by its stride. Two host lines it does not cover: the DSpark
+drafter's local ring gets window plus batch rows (capped at the
+context), and the memory budget counts FP8 K/V at half the FP16 bytes.
+One comment updated. No kernel change. Not measured on its own, and
+not exercised by our checks (DSpark off, FP16 K/V).
+
+Candidate: neon-057-ring-2048-fix
+Candidate: neon-059b-ring-pages-fastmod
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_common.h | 2 +-
+ engine/src/inkling2/metal/ink_metal_runner.h | 4 ++--
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_common.h b/engine/src/inkling2/metal/ink_metal_common.h
+index 56d244962..825e91db3 100644
+--- a/engine/src/inkling2/metal/ink_metal_common.h
++++ b/engine/src/inkling2/metal/ink_metal_common.h
+@@ -214,7 +214,7 @@ struct InkAttnArgs {
+     int32_t is_swa;      // 1 = SWA-1024 ring, 0 = global
+     int32_t swa_win;     // 1024
+     int32_t rel_extent;  // 1024
+-    int32_t kv_stride;   // per-slot KV capacity in tokens (1024 for SWA, max_ctx for global)
++    int32_t kv_stride;   // per-slot KV capacity in tokens (SWA ring >= swa_win + max_batch, 64-aligned, capped at max_ctx; max_ctx for global)
+     int32_t kv_fp8;      // 0 = FP16, 1 = FP8_E4M3
+     float scale;         // 1 / sqrt(128)
+     int32_t pad;
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 39fed2695..b2ac9fc78 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -547,7 +547,7 @@ struct InkMetalRunner {
+             if (ws_lim > (4ull << 30)) {
+                 const uint64_t os_headroom = (ws_lim <= (14ull << 30)) ? (1024ull << 20) : (1536ull << 20);
+                 // SWA KV (40 visits) + ShortConv + workspaces + compact DSpark SWA layers (0 & 2)
+-                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * 4ul;
++                const size_t swa_kv_b = 40ul * (size_t)max_slots * (size_t)swa_ring * c.n_kv * c.head_dim * (kv_is_fp8 ? 2ul : 4ul);
+                 const size_t sc_b = (size_t)c.n_visits * (size_t)max_slots * 3ul * (2ul * c.n_kv * c.head_dim + 2ul * c.hidden) * 4ul;
+                 const size_t ws_b = 512ull << 20;
+                 const uint64_t fixed_need = cur_alloc + swa_kv_b + sc_b + ws_b + os_headroom;
+@@ -702,7 +702,7 @@ struct InkMetalRunner {
+         if (use_dspark) {
+             const size_t dtkv = 32ul * c.n_kv * c.head_dim * sizeof(uint16_t);
+             for (int l = 0; l < 3; ++l) {
+-                dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win) : max_ctx;
++                dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win + max_batch) : max_ctx;
+                 const size_t dkv = (size_t)max_slots * (size_t)dsp_kv_stride[l] * c.n_kv * c.head_dim * sizeof(uint16_t);
+                 dsp_ctx_k[l] = cx->alloc(dkv);
+                 dsp_ctx_v[l] = cx->alloc(dkv);

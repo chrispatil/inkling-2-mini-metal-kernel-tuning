@@ -1,0 +1,98 @@
+From 48d4df1dcfacef23b8869f14802e739d87cd385a Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 00:48:00 -0500
+Subject: [PATCH 13/41] metal: reuse the one-token dispatch list across decode
+ steps
+
+Rebuilding about 1,300 dispatches per token (string lookups, heap
+allocations) is replaced by keeping the list, keyed on a few step flags.
+No kernel, argument or order changes.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++1.07% (SE 0.13).
+
+Candidate: fable-001-reuse-m1-dispatch-list
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 35 ++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index b42f7827b..029ade357 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -287,11 +287,18 @@ struct InkMetalRunner {
+ 
+     double last_gpu_ms = 0.0;
+ 
++    // Dispatch list of a single-token step, kept between steps (see forward_batch).
++    std::vector<mtl::Dispatch> m1_ds;
++    uint32_t m1_key = 0;   // flag set m1_ds was built for; 0: none
++    int m1_n_lg = 0;
++
+     bool init(mtl::Context& ctx, InkMetalModel& m, int slots, int ctx_len, int batch_cap,
+               bool enable_dspark, const std::string& vision_path,
+               const std::string& kernel_dir, bool kv_fp8_asked, std::string& err) {
+         cx = &ctx;
+         mod = &m;
++        m1_ds.clear();
++        m1_key = 0;
+         m5 = M5MaxCfg::detect(*cx);
+         if (m5.active && m5.use_residency_set) cx->enable_residency_set();
+         if (m5.active && m5.use_madv_willneed && mod->base && mod->map_len > 0) {
+@@ -1479,8 +1486,26 @@ struct InkMetalRunner {
+             ++n_active_slots;
+         }
+ 
+-        std::vector<mtl::Dispatch> ds;
+-        ds.reserve(2400);
++        // The dispatch list of a single-token step depends only on the flags in step_key: positions, slot ids and
++        // token ids reach the kernels through buffers, and every buffer and pipeline it names lives as long as the
++        // runner. So it is built once per flag set and the kept list is encoded again on later steps.
++        // A step that returns candidate rows (cand_out; only the M5 Max mode asks for them) adds top-128 dispatches and
++        // passes K by value, which the key does not describe: it builds its list every time, as upstream does, and
++        // leaves the kept list alone.
++        uint32_t step_key = 0;
++        if (M == 1 && !is_tree && step.logits_rows.empty() && !cand_out)
++            step_key = 1u | (step.capture_taps ? 2u : 0u) | (step.record_verify_ring ? 4u : 0u) |
++                       (step.compute_logits ? 8u : 0u) | (logits_out ? 16u : 0u) | (argmax_out ? 32u : 0u) |
++                       ((uint32_t)(step.logits_last_only_idx + 1) << 8);
++        const bool reuse_ds = step_key != 0 && step_key == m1_key;
++        std::vector<mtl::Dispatch> ds_once;
++        std::vector<mtl::Dispatch>& ds = step_key != 0 ? m1_ds : ds_once;
++        int n_lg = reuse_ds ? m1_n_lg : 0;
++        if (!reuse_ds) {
++            if (step_key != 0) m1_key = 0;
++            ds.clear();
++            ds.reserve(2400);
++        }
+ 
+         auto copy_buf = [&](const mtl::Buffer& src, size_t src_off, const mtl::Buffer& dst, size_t dst_off, int n_floats) {
+             // Simple copy via ink_add or direct? Use a tiny zero-overhead kernel or copy through ink_rms?
+@@ -1490,6 +1515,7 @@ struct InkMetalRunner {
+         };
+         (void)copy_buf;
+ 
++        if (!reuse_ds) {   // builds ds; the body keeps its indentation
+         // 1. Embedding + embed_norm (bypassing embed_norm for Vision image tokens!)
+         {
+             const auto& eti = mod->man.get("model.llm.embed.weight");
+@@ -2716,7 +2742,7 @@ struct InkMetalRunner {
+         }
+ 
+         // 7. Unembed + softcap(30.0) + argmax (fused unembed+argmax when logits_out == nullptr & n_lg == 1!)
+-        int n_lg = 0;
++        n_lg = 0;
+         if (step.compute_logits) {
+             const auto& uti = mod->man.get("model.llm.unembed.weight");
+             if (step.logits_last_only_idx >= 0) {
+@@ -2941,6 +2967,9 @@ struct InkMetalRunner {
+             }
+         }
+ 
++        if (step_key != 0) { m1_key = step_key; m1_n_lg = n_lg; }
++        }   // !reuse_ds
++
+         // Execute ALL 48 visits in ONE Metal command buffer!
+         last_gpu_ms = exec_dispatches(ds) * 1e3;
+         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {

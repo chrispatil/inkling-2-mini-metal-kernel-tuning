@@ -1,0 +1,55 @@
+From 2247f309749107b35461c275f377b0ec94f8221a Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 05:00:20 -0500
+Subject: [PATCH 36/41] metal: use two SIMD groups for the 32-row MoE bucket
+
+Extends the two-SIMD-group (64-thread) schedule to the 32-row bucket;
+SLM stays at 8 KB. Results are identical.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.61% (SE
+0.14).
+
+Candidate: neon-053-moe-32row-sg2-64t
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 4 ++--
+ engine/src/inkling2/metal/ink_metal_runner.h  | 4 ++--
+ 2 files changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 34ccf8c8f..ed1ada7d5 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -944,8 +944,8 @@ kernel void ink_mpp_moe_dn_dir(
+     template [[host_name("ink_mpp_moe_dn_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_dn_dir<CODE, 8, 1, 2>)  ink_mpp_moe_dn_dir<CODE, 8, 1, 2>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 16, 1, 2>) ink_mpp_moe_gu_dir<CODE, 16, 1, 2>; \
+     template [[host_name("ink_mpp_moe_dn_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 16, 1, 2>) ink_mpp_moe_dn_dir<CODE, 16, 1, 2>; \
+-    template [[host_name("ink_mpp_moe_gu_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 32, 1>) ink_mpp_moe_gu_dir<CODE, 32, 1>; \
+-    template [[host_name("ink_mpp_moe_dn_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 32, 1>) ink_mpp_moe_dn_dir<CODE, 32, 1>; \
++    template [[host_name("ink_mpp_moe_gu_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 32, 1, 2>) ink_mpp_moe_gu_dir<CODE, 32, 1, 2>; \
++    template [[host_name("ink_mpp_moe_dn_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 32, 1, 2>) ink_mpp_moe_dn_dir<CODE, 32, 1, 2>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_64")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 64, 1>) ink_mpp_moe_gu_dir<CODE, 64, 1>; \
+     template [[host_name("ink_mpp_moe_dn_" CNAME "_64")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 64, 1>) ink_mpp_moe_dn_dir<CODE, 64, 1>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_128")]] kernel decltype(ink_mpp_moe_gu_dir<CODE, 64, 2>) ink_mpp_moe_gu_dir<CODE, 64, 2>; \
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 8cff59d7d..eec1ef6ea 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2506,7 +2506,7 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d32;
+                     d32.barrier = false;
+-                    d32.p = pick_gu(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = 128; d32.indirect = &b_mpp_meta;
++                    d32.p = pick_gu(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = use_dbuf ? 128 : 64; d32.indirect = &b_mpp_meta;
+                     d32.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                 mtl::Arg::B(b_mpp_xs), mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_tiles_32),
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+@@ -2551,7 +2551,7 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d32;
+                     d32.barrier = false;
+-                    d32.p = pick_dn(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = 128; d32.indirect = &b_mpp_meta;
++                    d32.p = pick_dn(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = use_dbuf ? 128 : 64; d32.indirect = &b_mpp_meta;
+                     d32.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                 mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_tiles_32),
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};

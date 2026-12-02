@@ -1,0 +1,77 @@
+From 0bdc05f899a7447df3ad6bc6649bbe8ece6c0903 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 08:45:21 -0500
+Subject: [PATCH 04/41] metal: use 16 instead of 8 split-K attention partitions
+ for one row
+
+128 threadgroups instead of 64 and shorter serial key loops for single-
+row attention. FP32 merge order changes.
+Measured (M3 Max, vs. the previous patch): decode at 10k context +3.9%
+(SE 0.6), +4.7% (SE 0.1) on a quiet re-run; short context flat.
+
+Candidate: astra-011r-sixteen-attn-splits
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 4 ++--
+ engine/src/inkling2/metal/ink_metal_runner.h  | 7 ++++---
+ 2 files changed, 6 insertions(+), 5 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 98de942be..ab592c3be 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -1013,7 +1013,7 @@ kernel void ink_relpos_gqa_splitk(
+     uint3 tgp  [[threadgroup_position_in_grid]],
+     uint sg    [[simdgroup_index_in_threadgroup]],
+     uint lane  [[thread_index_in_simdgroup]]) {
+-    constexpr int S_PARTS = 8;
++    const int S_PARTS = A.M == 1 ? 16 : 8;
+     threadgroup float sh_m[3][4];
+     threadgroup float sh_l[3][4];
+     threadgroup float sh_o[3][4 * INK_HD];
+@@ -1124,9 +1124,9 @@ kernel void ink_relpos_gqa_splitk_reduce(
+     device const float* sinks_buf [[buffer(2)]],  // [M, 24]
+     device const float* gate_buf  [[buffer(3)]],  // [M, 24, 128]
+     device float* attn_out        [[buffer(4)]],  // [M, 24, 128]
++    constant int& S_PARTS [[buffer(5)]],
+     uint2 tgp [[threadgroup_position_in_grid]],
+     uint tid  [[thread_index_in_threadgroup]]) {
+-    constexpr int S_PARTS = 8;
+     const int m = int(tgp.x), h = int(tgp.y);
+     const size_t base = ((size_t)m * INK_NH + h) * S_PARTS;
+ 
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 0c57b9341..d33cbccab 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1931,7 +1931,7 @@ struct InkMetalRunner {
+                     d2.p = &p_relpos_gqa_splitk_red;
+                     d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                     d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
+-                               mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
++                               mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out), mtl::Arg::V(8)};
+                     ds.push_back(std::move(d2));
+                 } else {
+                     if (use_mpp_attn) {
+@@ -2016,9 +2016,10 @@ struct InkMetalRunner {
+                         for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
+                         const int splitk_min_p = is_apple10 ? 64 : 256;
+                         if (M == 1 || (M <= 32 && max_p >= splitk_min_p)) {
++                            const int parts = M == 1 ? 16 : 8;
+                             mtl::Dispatch d1;
+                             d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+-                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;
++                            d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = (uint32_t)parts; d1.tg[0] = 128;
+                             d1.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r),
+                                        mtl::Arg::B(mod->rel_proj_t_f16_buf, (size_t)ip * 1025 * 16 * 2),
+                                        mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
+@@ -2029,7 +2030,7 @@ struct InkMetalRunner {
+                             d2.p = &p_relpos_gqa_splitk_red;
+                             d2.grid[0] = (uint32_t)M; d2.grid[1] = (uint32_t)c.n_head; d2.tg[0] = 128;
+                             d2.args = {mtl::Arg::B(b_attn_part_o), mtl::Arg::B(b_attn_part_ml),
+-                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out)};
++                                       mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn), mtl::Arg::B(b_attn_out), mtl::Arg::V(parts)};
+                             ds.push_back(std::move(d2));
+                         } else {
+                             mtl::Dispatch da;

@@ -1,0 +1,101 @@
+From 219df703c4b08916e98012c96b7a2a799729ff17 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 01:46:20 -0500
+Subject: [PATCH 17/41] metal: run single-row RMSNorm on 1024 threads
+
+Each thread owns at most 3 of the 2304 elements instead of 9, so both
+loops are a third as long. The FP32 sum order changes.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++0.82% (SE 0.07), decode (10k context) +1.08% (SE 0.17).
+
+Candidate: fable-005-wide-rms-norm
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 19 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  |  7 +++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 60e8ceeba..88f72d6dd 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -596,6 +596,25 @@ kernel void ink_rms_norm(
+     for (uint d = tid; d < uint(D); d += 256) yp[d] = xp[d] * inv * w[d];
+ }
+ 
++// Single-row RMSNorm on one 1024-thread group: each thread owns at most three elements instead of nine, so both
++// loops are a third as long. The sum of squares is reduced in a different order than ink_rms_norm (stride 1024,
++// 32 SIMD-group partials).
++kernel void ink_rms_norm_wide_m1(
++    device const float* x_in  [[buffer(0)]],
++    device const float* w     [[buffer(1)]],
++    device float* y_out       [[buffer(2)]],
++    constant int& D           [[buffer(3)]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float sh[32];
++    float ss = 0.0f;
++    for (uint d = tid; d < uint(D); d += 1024) {
++        const float v = x_in[d];
++        ss += v * v;
++    }
++    const float inv = rsqrt(ops_tg_sum(ss, sh, tid, 1024) / float(D) + INK_RMS_EPS);
++    for (uint d = tid; d < uint(D); d += 1024) y_out[d] = x_in[d] * inv * w[d];
++}
++
+ // Residual add: out[i] = a[i] + b[i]
+ kernel void ink_add(
+     device const float* a [[buffer(0)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 9be0950a8..e6a1cb80d 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -185,6 +185,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_softcap, p_argmax_rows;
+ 
+     mtl::Pipeline p_f32_coop_row;
++    mtl::Pipeline p_rms_norm_wide_m1;
+     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
+     mtl::Pipeline p_dsp_qk_rope, p_dsp_attn, p_dsp_swiglu;
+     mtl::Pipeline p_dsp_mjoint_bf16, p_dsp_mjoint_q8, p_dsp_mjoint_tree_bf16, p_dsp_mjoint_tree_q8, p_dsp_mrnn, p_dsp_mrnn_tree, p_dsp_add_bias;
+@@ -445,6 +446,7 @@ struct InkMetalRunner {
+         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
+         p_ctrl_fuse_norm      = cx->pipeline(lib_ops, "ink_ctrl_fuse_norm");
+         p_rms_norm            = cx->pipeline(lib_ops, "ink_rms_norm");
++        p_rms_norm_wide_m1    = cx->pipeline(lib_ops, "ink_rms_norm_wide_m1");
+         p_add                 = cx->pipeline(lib_ops, "ink_add");
+         p_copy_f32            = cx->pipeline(lib_ops, "ink_copy_f32");
+         p_sconv4_multi        = cx->pipeline(lib_ops, "ink_sconv4_multi");
+@@ -1547,6 +1549,8 @@ struct InkMetalRunner {
+         // Helper for 1 physical layer visit (ip, visit, pass_idx)
+         int n_blocks = 0;
+         int prelude_n_blocks = 0;
++        // Single-row RMSNorm runs on one 1024-thread group when the GPU allows that many threads for the kernel.
++        const bool rms_wide = (M == 1 && p_rms_norm_wide_m1.max_threads >= 1024);
+ 
+         auto push_copy = [&](const mtl::Arg& src, const mtl::Arg& dst, int n_floats) {
+             mtl::Dispatch d;
+@@ -1620,6 +1624,7 @@ struct InkMetalRunner {
+                     mtl::Dispatch d;
+                     d.p = &p_rms_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
+                     d.args = {mtl::Arg::B(b_cur), mod->tw(p + ".attn_norm.weight"), mtl::Arg::B(b_in3), mtl::Arg::V(D)};
++                    if (rms_wide) { d.p = &p_rms_norm_wide_m1; d.tg[0] = 1024; }
+                     ds.push_back(std::move(d));
+                 } else {
+                     const int nq = is_swa ? 1 : 3;
+@@ -1809,6 +1814,7 @@ struct InkMetalRunner {
+                         dn.barrier = (j == 0);
+                         dn.p = &p_rms_norm; dn.grid[0] = (uint32_t)M; dn.tg[0] = 256;
+                         dn.args = {mtl::Arg::B(b_cat, dst_off), mod->tw(nkey), mtl::Arg::B(b_in3, dst_off), mtl::Arg::V(D)};
++                        if (rms_wide) { dn.p = &p_rms_norm_wide_m1; dn.tg[0] = 1024; }
+                         ds.push_back(std::move(dn));
+                     }
+                 }
+@@ -2361,6 +2367,7 @@ struct InkMetalRunner {
+                     mtl::Dispatch dn;
+                     dn.p = &p_rms_norm; dn.grid[0] = (uint32_t)M; dn.tg[0] = 256;
+                     dn.args = {mtl::Arg::B(b_mlp_in), mod->tw(p + ".mlp_norm.weight"), mtl::Arg::B(b_mlp_in), mtl::Arg::V(D)};
++                    if (rms_wide) { dn.p = &p_rms_norm_wide_m1; dn.tg[0] = 1024; }
+                     ds.push_back(std::move(dn));
+                 }
+             }
