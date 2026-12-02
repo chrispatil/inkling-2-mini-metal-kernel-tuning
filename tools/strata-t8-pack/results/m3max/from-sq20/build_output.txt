@@ -1,0 +1,5 @@
+source: SQ-20 (Inkling-2-Mini-SQ-20.strata), 19346685952 bytes, sha256 0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97 = Strata's published digest (13 s)
+wrote $WORK/Inkling-2-Mini-SQ-20-T8-U6.strata (18135547904 bytes; the source has 19346685952) in 24 s: 145 tensors re-encoded, relative RMS error 0.0086 to 0.0275 (Q8_ROW), 0.0241 (S6_K unembed)
+model tensors: the 145 re-encoded ones and the 501 copied ones are those of the pack the README's numbers were measured on
+section 1: 2459207104 bytes, sha256 ba91af254b8be5ac1e706705a371608c4bfe346b84e2311227b8ed93d1f013b7 = the pack the README's numbers were measured on
+report: $WORK/Inkling-2-Mini-SQ-20-T8-U6.build.json

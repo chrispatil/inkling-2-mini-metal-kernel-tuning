@@ -1,0 +1,7 @@
+source: SQv2-20 (Inkling-2-Mini-SQv2-20.strata), 19374768128 bytes, sha256 429671f8eb5b50e593856e6eb82ebb7da9d1f07e99b553438b196f72cc86a6d6 = Strata's published digest (9 s)
+Inkling-2-Mini-SQv2-20-T8-U6.strata: 18163630080 bytes, header sha256 d63d664e8f620f08816eb3c6019c3d97e42dea8878ff5769e3c66bd4fd1415f6
+145 of 145 re-encoded tensors are, byte for byte, this machine's re-encoding of the source's; 555 of 555 other tensors are the source's bytes
+largest relative RMS error by kind: gate_attn 0.0106, wk_dv 0.0159, wo_ud 0.0123, wq_du 0.0112, wr_du 0.0275, wv_dv 0.0125, unembed 0.0241
+model tensors: the 145 re-encoded ones and the 501 copied ones are those of the pack the README's numbers were measured on
+section 1: 2459992064 bytes, sha256 3ff5d92c4303564d44520305074d12d9b08dcfdf07c7a86e44f4f08ef1f83e28 = this tool's output for SQv2-20
+verify: ok (header, manifest text, every tensor, the tables, sections 3, 4, 5 and all padding)
