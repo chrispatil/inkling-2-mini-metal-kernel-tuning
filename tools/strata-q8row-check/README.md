@@ -41,6 +41,7 @@ The hook is **not part of the fix** and is not meant for upstream. Without it, s
 - An Apple Silicon Mac. Measured on an M3 Max, 64 GB, macOS 27.2.1; other Macs are untested. The packs are about 19 GB each and the engine loads one at a time.
 - Strata's source at commit `8db8753d5` (the `main` branch on 2026-11-29). The fix was also checked on tag `v0.2.21`; the patches here are for `8db8753d5`.
 - The Inkling 2 Mini **SQ-20** pack that Strata 0.2.21 downloads: `Inkling-2-Mini-SQ-20.strata`, 19,346,685,952 bytes, sha256 `0bbfd52344f0dd4779a7807b5f73554a812f24c035e6877b63cd0d499f7e1b97`. The script refuses other files unless you pass `--any-source` (untested).
+- Strata 0.2.23 downloads a different SQ-20 file, `Inkling-2-Mini-SQv2-20.strata` (another layout, five more tables and another version of the DSpark drafter; the model tensors are byte-identical). This kit does not accept it and was not tried on it. The older file was still in [Strata's Hugging Face repository](https://huggingface.co/strata-engine/Inkling-2-Mini-Strata) on 2026-11-30.
 - About 40 GB of free disk for the two test packs.
 - `cmake`, `ninja`, Xcode's command line tools, `git`, and [`uv`](https://docs.astral.sh/uv/) (the Python scripts declare their own dependencies: numpy and zstandard).
 - Optional: the released SQ-15 pack, to check one more released pack for unchanged output.
