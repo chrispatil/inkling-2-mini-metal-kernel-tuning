@@ -26,15 +26,16 @@ After the kernel tuning, most of a decode token's time on this Mac goes into rea
 
 ## What I measured, and its limits
 
-Every speed and quality number is for **the pack I built on 2026-11-28 from the older SQ-20 file** (called "the measured pack" below), on one machine (M3 Max, 64 GB), with **the tuned build** (Strata `v0.2.21` plus this repository's 39 patches; the loop's own build of them), **DSpark off**, and the same binary on both packs. Details and the full discussion are in the main README; in short:
+Every speed and quality number is for **the pack I built on 2026-11-28 from the older SQ-20 file** (called "the measured pack" below), on one machine (M3 Max, 64 GB), with **DSpark off** and the same binary on both packs. The first three results are with **the tuned build** (Strata `v0.2.21` plus this repository's 39 patches; the loop's own build of them, 2026-11-28); the fourth is with stock Strata kernels. Details and the full discussion are in the main README; in short:
 
 - **Speed:** short decode **53.1 → 68.7 tok/s (+29.3 ± 0.1 %)**, decode at a 10,000-token context **49.8 → 63.3 tok/s (+27.1 ± 0.3 %)**, 10,000-token prefill unchanged (+0.1 ± 0.2 %). Five alternating pairs plus a warm-up pair; ± is the paired standard error.
 - **Likelihood, the main quality test:** on 40 documents (9,445 scored tokens) the pack predicts the true next token slightly worse than SQ-20: **+0.0021 nats per token**, the mean over documents, with a 95 % interval of −0.0003 to +0.0045 (paired bootstrap over documents, stratified by kind of text). The pass rule had three parts: the upper end of that interval at most +0.02 nats; the same for a second comparison with each side at its own best-fitting temperature (interval −0.0002 to +0.0021); and no kind of text worse than +0.05 on average (the largest is +0.0041). All three hold, so by that rule the pack is noninferior. It is not identical.
 - **Generation, as a tripwire for gross damage only:** GPQA Diamond 39/50 (SQ-20: 40/50) and IFEval 91/100 (SQ-20: 89/100) on fixed slices at temperature 1.0. Two runs of the same pack differ by this much.
+- **Speed on stock Strata kernels** (2026-12-01, Strata `v0.2.23`, none of our kernel patches): short decode **40.7 → 50.8 tok/s (+24.7 ± 0.09 %)**, decode at a 10,000-token context **37.9 → 46.4 tok/s (+22.3 ± 0.06 %)**, 10,000-token prefill unchanged (+0.05 ± 0.03 %). Ten alternating pairs plus a warm-up pair, quiet Mac on its 140 W charger. The binary, exactly: **stock v0.2.23 kernels + PR #7098 ring fix (+ the five kv_stride sites) + inert measurement hooks**. That is Strata `v0.2.23`'s own kernels; upstream's open fix for the ring overwrite ([PR #7098](https://github.com/Niko1221/Strata/pull/7098)) with the same change at the five further places where `v0.2.23` addresses the ring; and our measurement hooks, which do nothing in a timing run. It is our own build, not a Strata release binary. SQ-20 here is the older file, `Inkling-2-Mini-SQ-20.strata`.
 
 What that does **not** show:
 
-- **No speed or quality comparison with stock Strata kernels on this pack.** So there is no "stock SQ-20 to tuned 8-bit" number, and no speed number for this pack without the patches. (Stock kernels did run the pack in our correctness checks; see the table of engines below.)
+- **No quality run with stock Strata kernels**: the likelihood and generation results are for the tuned build only. And no "stock SQ-20 to tuned 8-bit" number: each speed result compares the two packs on one binary. (Stock kernels also ran the pack in our correctness checks; see the table of engines below.)
 - No other Mac, no other day. Compare within a pair, not across days.
 - No tool calls that must execute, no code that must run, no long-context retrieval, no DSpark.
 - No speed or quality run of the pack built from `SQv2-20`. For that file there is a correctness check only (next section).
@@ -191,7 +192,7 @@ The engine takes the pack as a file path; that is how every run loaded it. Which
 
 | Pack | Engine to use | What that combination has behind it |
 |---|---|---|
-| built from `SQ-20` | Strata 0.2.21 with this repository's patches (`./build-inkling/strata-inkling` from `patches/strata-0.2.21/apply.sh`, `strata-inkling 0.1.67`) | everything in "What I measured" (on the measured pack, which has the same weights, drafter and layout) |
+| built from `SQ-20` | Strata 0.2.21 with this repository's patches (`./build-inkling/strata-inkling` from `patches/strata-0.2.21/apply.sh`, `strata-inkling 0.1.67`) | the tuned-build results in "What I measured" (on the measured pack, which has the same weights, drafter and layout). Our stock-kernel build of Strata 0.2.23 also read and timed the measured pack |
 | built from `SQv2-20` | a Strata 0.2.23 engine (`strata-inkling 0.1.70`). **Not** the `build-inkling` binary of the 0.2.21 patch series: it cannot read this layout | the correctness check above, on our own 0.2.23 builds; no Strata release binary was run |
 
 The quick benchmark of the main README with the pack swapped in (I did not run this exact command line on either pack):
@@ -206,9 +207,9 @@ Which engines ran which pack:
 
 | Engine | Pack | What was run |
 |---|---|---|
-| `v0.2.21` with this repository's 39 patches | the measured pack | Everything in "What I measured, and its limits". |
+| `v0.2.21` with this repository's 39 patches | the measured pack | The tuned-build results in "What I measured, and its limits": speed, likelihood, generation. |
 | `v0.2.21` stock kernels, with our measurement hooks and upstream's ring fix | the measured pack | The correctness reference for the per-visit check. No speed, no quality run. |
-| `v0.2.23`: stock kernels with our measurement hooks and upstream's ring fix, and our port of the 39 patches (not published yet) | the measured pack | The correctness gate, on 2026-11-29: the port agrees with the stock kernels on this pack at the usual level. No speed, no quality run. |
+| `v0.2.23`: stock kernels with our measurement hooks and upstream's ring fix, and our port of the 39 patches (not published yet) | the measured pack | The correctness gate, on 2026-11-29: the port agrees with the stock kernels on this pack at the usual level. Speed, on 2026-12-01: the stock-kernel build timed this pack against SQ-20 ("Speed on stock Strata kernels" above); the port's timing is in [docs/results.md](../../docs/results.md#the-patches-on-strata-v0223-port-not-published-yet). No quality run. |
 | the same two `v0.2.23` builds | the pack built from `SQv2-20` | 2026-11-30: output byte-identical to the measured pack's, drafter off; the stock-kernel build on exactly this script's output, the port on an earlier build of it (see "The two SQ-20 files"). No speed, no quality run. |
 | An unmodified Strata release binary, any version | either | Not run by me. |
 

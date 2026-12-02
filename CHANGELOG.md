@@ -2,6 +2,22 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
+## v1.2.0+strata-0.2.21 (2026-12-02)
+
+**The 39 patches are unchanged from v1.0.0** (same series under `patches/strata-0.2.21/`, same Strata `v0.2.21` / `strata-inkling` `0.1.67` base). This release adds one tool and new measurements.
+
+Added:
+
+- **[tools/strata-t8-pack](tools/strata-t8-pack/README.md): the script that builds the experimental 8-bit pack `SQ-20-T8-U6` from your own SQ-20 file.** It takes either SQ-20 file (the one Strata 0.2.21 and 0.2.22 download, or 0.2.23's `SQv2-20`), checks the source against Strata's published digest, checks each of the 145 re-encoded tensors against the pack we measured, and has a `verify` command that compares a built pack byte by byte. No weights are shipped.
+- **What the two SQ-20 files have in common** (compared 2026-11-30): all 646 model tensors and all 3,072 expert bodies are byte-identical; the DSpark drafter's 54 tensors differ, and the newer file has another layout and five more tables. The pack built from the newer file therefore has the measured model weights but is a different file. With DSpark off it gave byte-identical output to the measured pack on two of our own Strata `v0.2.23` builds; its speed was not measured. Details in the tool's README.
+- **The 8-bit pack timed on stock Strata kernels** (measured 2026-12-01, Strata `v0.2.23`, none of our kernel patches): short decode **40.7 → 50.8 tok/s (+24.7 ± 0.09 %)**, 10k decode **37.9 → 46.4 tok/s (+22.3 ± 0.06 %)**, 10k prefill unchanged, against SQ-20 on the same binary (stock v0.2.23 kernels + PR #7098 ring fix (+ the five kv_stride sites) + inert measurement hooks). Speed only. The **+29 %** on the tuned `v0.2.21` build (measured 2026-11-28) stands as it was. See [An 8-bit trunk pack](README.md#an-8-bit-trunk-pack-sq-20-t8-u6-more-decode-speed-from-fewer-weight-bytes).
+- **First numbers for a port of the patches to Strata `v0.2.23`** (measured 2026-12-01; **the port is not published**, and builds with our measurement hooks were timed): it measures the same as the `v0.2.21` release kernels on both packs, and **+36.5 % / +36.2 % / +16.4 %** (short decode / 10k decode / 10k prefill) over stock `v0.2.23` kernels on SQ-20. In [docs/results.md](docs/results.md#the-patches-on-strata-v0223-port-not-published-yet).
+
+Changed:
+
+- The README's 8-bit pack section no longer says the re-encoding script is missing, and it separates the tuned-build results from the stock-kernel timing.
+- The README now says that a port to Strata `v0.2.23` exists but is not published; the published series still targets `v0.2.21`.
+
 ## v1.1.0+strata-0.2.21 (2026-11-29)
 
 **The 39 patches are unchanged from v1.0.0** (same series under `patches/strata-0.2.21/`, same Strata `v0.2.21` / `strata-inkling` `0.1.67` base). This release adds results, one tool, and documentation.
