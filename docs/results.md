@@ -282,21 +282,40 @@ Measured 2026-12-01 (quiet Mac on its 140 W charger, DSpark off, 10 alternating 
 
 **Published as [`patches/strata-0.2.24/`](../patches/strata-0.2.24/README.md) in release `v1.3.0`**: 41 patches on tag `v0.2.24` (engine `0.1.72`). It is the 39 patches of the `v0.2.21` series, with patch 39 reduced to two host lines because `v0.2.24` contains upstream's own ring fix, plus two patches kept later (patch 40, the `Q8_ROW` twin of the fused output projection; patch 41, a trim of the last layer visit of a prefill step). The v0.2.23 port of the section above was the step in between; it was never published.
 
-**Correctness gate** (2026-12-02, M3 Max 64 GB, DSpark off, FP16 K/V, one request slot; a build of the same 41 changes with our measurement hooks, against stock `v0.2.24` kernels with the same hooks; the older-layout SQ-20 file and the 8-bit pack built from it):
+**Correctness gate** (2026-12-02, and 2026-12-03 for the `SQv2-20` row; M3 Max 64 GB, DSpark off, FP16 K/V, one request slot; a build of the same 41 changes with our measurement hooks, against stock `v0.2.24` kernels with the same hooks). The packs are the older-layout SQ-20 file, the 8-bit pack built from it, and `SQv2-20`, the SQ-20 file that Strata 0.2.23 and 0.2.24 download:
 
 | Pack | Prefill dumps against stock `v0.2.24` | Per-visit error, 99th percentile | Largest cell | Near-tie exemptions | Long-context window | Mean change of next-token NLL (decode texts) |
 |---|---|---:|---:|---:|---|---:|
 | SQ-20 | 3 of 3 byte-identical | `7.7e-6` | `1.1e-4` | 0 | match | −0.0015 nats |
 | SQ-20-T8-U6 | 3 of 3 byte-identical | `7.9e-6` | `5.7e-2` | 1 | match | −0.0015 nats |
+| `SQv2-20` | 3 of 3 byte-identical | `7.7e-6` | `1.1e-4` | 0 | match | −0.0015 nats |
 
 - The one large cell on the 8-bit pack is the near-tie between the 8th and 9th routed expert described [above](#the-8-bit-trunk-pack-sq-20-t8-u6); the gate recognises it by the router's score margin (`3e-8` here) and exempts it.
 - The three prefill dumps per pack: a 2,048-token prompt in chunks of 512, and the last row of each chunk for a 2,048-token and a 10,000-token prompt.
 - The exported series builds a binary that is byte-identical to the development build of the same tree, and that tree differs from the gated one only in the hook code (two files).
-- The path that reads more than 64 logit rows after a step, which patch 41 has a guard for, was checked on the v0.2.23 port (128-row dumps byte-identical with and without patches 40 and 41, both packs), not again on `v0.2.24`.
+- The `SQv2-20` row has the same numbers as the SQ-20 row, and that is expected: the two files hold the same model tensors, the stock reference's per-visit data has the same hashes on both, and the three prefill dumps are the same bytes on both.
+- The path that reads more than 64 logit rows after a step, which patch 41 has a guard for (2026-12-03, SQ-20 and the 8-bit pack): a 128-row dump of one step from the hooked `v0.2.24` build is byte-identical to the same dump from our v0.2.23 port with 41 patches, and the rows of a 64-row dump that ends at position 127 are byte-identical to the same rows of the 128-row dump. The comparison is with the v0.2.23 port, not with stock `v0.2.24`; on v0.2.23 the 128-row dump had been byte-identical with and without patches 40 and 41.
 
-**Speed:** <<TIMING TONIGHT>>
+**Speed** (night of 2026-12-02 to 12-03; quiet Mac on its 140 W charger, DSpark off, the older-layout SQ-20 file, 10 alternating pairs after a 9-minute warm-up of six uncounted pairs). **Both binaries carry our measurement hooks** (inert in a timing run): the build of the 41 changes that passed the gate, against stock `v0.2.24` kernels with the same hooks. On `v0.2.24` the stock side needs no ring fix added; it is upstream's own. The hook-free build that `apply.sh` produces was not timed.
 
-**Not checked on `v0.2.24`:** an M5 Max (default mode, and the opt-in fast and exact modes), FP8 K/V, DFlash 2 and DSpark, more than one request slot, the quality runs, and `SQv2-20` as the pack under the gate. The series has guards that keep upstream's code for those hardware and format paths where our patches would have replaced it; the guards were written by reading the code, and other patches of the series still run in those modes. The list is in the [series README](../patches/strata-0.2.24/README.md).
+| Case | Stock `v0.2.24` kernels | 41 patches | Gain |
+|---|---:|---:|---:|
+| Short decode | 40.87 tok/s | 55.65 tok/s | **+36.16 ± 0.05 %** |
+| 10k decode | 38.12 tok/s | 51.70 tok/s | **+35.64 ± 0.21 %** |
+| 10k prefill | 802.4 tok/s | 948.9 tok/s | **+18.26 ± 0.04 %** |
+
+Run-to-run CV 0.05–0.07 % on the stock side and 0.06–0.48 % on the patched side (the highest is 10k decode); no thermal limit; battery 78 → 77 % on the charger. A compile job was running on the CPU at the start of the first warm-up pair and was gone at its end; none of the process snapshots taken around the counted pairs shows a compiler. On the 8-bit pack the same build was timed against our v0.2.23 port with 41 patches (also hooked, 10 pairs) and measures the same: short decode −0.16 ± 0.17 % (69.9 and 69.8 tok/s), 10k decode +0.03 ± 0.19 % (64.0 tok/s), 10k prefill +0.06 ± 0.08 % (913 tok/s). The 8-bit pack was not timed against stock `v0.2.24` kernels, and no timing used `SQv2-20`.
+
+**Quality check** (2026-12-03; the hooked build of the 41 changes, served through `strata serve` with `--draft off`, one slot, temperature 1.0, on the frozen slice of 50 GPQA Diamond items and 100 IFEval prompts described in [measurement.md](measurement.md#5-end-to-end-quality-checkpoints-gpqa-and-ifeval)). The reference is our older stock baseline of that section (stock kernels, an earlier run), compared item by item. **No stock `v0.2.24` build was served for this check.** The server layer was Strata's Control `0.1.68`, the one of the earlier checkpoints, not the Control `0.1.72` that ships with `v0.2.24`; only the engine binary was the new one.
+
+| Pack on the patched `v0.2.24` build | GPQA, 50 items (older stock baseline 39) | IFEval, 100 prompts (older stock baseline 86) | IFEval, 154 instructions (baseline 140) | Verdict |
+|---|---|---|---|---|
+| SQ-20 (older-layout file) | 40 (1 item lost, 2 gained; one-sided McNemar p = 0.88) | 89 (3 lost, 6 gained; p = 0.91) | 143 | PASS |
+| SQ-20-T8-U6 | 39 (2 lost, 2 gained; p = 0.69) | 90 (3 lost, 7 gained; p = 0.95) | 144 | PASS |
+
+No unanswered GPQA item and no truncated response in either run. Between the two packs on this one binary: GPQA 39 for the 8-bit pack against 40 for SQ-20 (3 items only SQ-20 got right, 2 only the 8-bit pack; p = 0.50), IFEval 90 against 89 (4 and 5; p = 0.75). As before, this is a tripwire for gross damage (a drop of several points would pass it), on prompts below 1,024 tokens.
+
+**Not checked on `v0.2.24`:** an M5 Max (default mode, and the opt-in fast and exact modes), FP8 K/V, DFlash 2, anything with DSpark on, more than one request slot, and the hook-free build itself in the gate, the timing or the quality check. The series has guards that keep upstream's code for those hardware and format paths where our patches would have replaced it; the guards were written by reading the code, and other patches of the series still run in those modes. The list is in the [series README](../patches/strata-0.2.24/README.md).
 
 ### oMLX 0.8.2 through each server's API
 

@@ -2,7 +2,7 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
-## v1.3.0+strata-0.2.24 (date to be set at release)
+## v1.3.0+strata-0.2.24 (2026-12-03)
 
 **New: a patch series for Strata `v0.2.24`.** The 39 patches for `v0.2.21` are unchanged (same files under `patches/strata-0.2.21/`). From this release on, the build metadata names the newest Strata version the release has a series for, so it changes from `strata-0.2.21` to `strata-0.2.24`.
 
@@ -12,16 +12,17 @@ Added:
   - patch 40, `fable-024-q8row-wo-sconv-res`: the fused attention output projection for packs that store that matrix as `Q8_ROW` (the experimental 8-bit pack). Measured on the `v0.2.21` base with that pack: +1.03 ± 0.11 % short decode, +0.93 ± 0.40 % 10k decode. No path changes on SQ-20.
   - patch 41, `neon-t8-001-last-visit-tail-trim`: the last layer visit of a prefill step runs only on the rows that are read again. Measured on the `v0.2.21` base: +3.18 ± 1.01 % 10k prefill on the 8-bit pack, +2.25 ± 0.06 % on SQ-20.
 - **Guards for upstream's newer code paths.** Where a patch would have replaced a path that is new since `v0.2.21` (the M5 Max mode with its int8 trunk and other kernels, FP8 K/V, candidate rows, tree and tap steps), the patch's author changed it so that upstream's path stays as it is. The series README lists them per patch.
-- **Checked** (2026-12-02, M3 Max, DSpark off, FP16 K/V, one slot): the series applies to a fresh clone of `v0.2.24` and builds; our correctness gate passed on SQ-20 and on the 8-bit pack, with prefill byte-identical to stock `v0.2.24`. Details in [docs/results.md](docs/results.md#the-patch-series-for-strata-v0224).
-- **Speed of the `v0.2.24` series:** <<TIMING TONIGHT>>
-- **Not checked for the `v0.2.24` series:** an M5 Max, FP8 K/V, DFlash 2, DSpark, more than one request slot, and the quality runs (GPQA, IFEval). The release checklist in the README asks for a quality run on a new base; this release does not have one.
+- **Checked** (2026-12-02 and 12-03, M3 Max, DSpark off, FP16 K/V, one slot): the series applies to a fresh clone of `v0.2.24` and builds; our correctness gate passed on SQ-20, on `SQv2-20` (the SQ-20 file that Strata 0.2.23 and 0.2.24 download) and on the 8-bit pack, with prefill byte-identical to stock `v0.2.24` on all three; the path for more than 64 logit rows gives the same bytes as on our v0.2.23 port. Details in [docs/results.md](docs/results.md#the-patch-series-for-strata-v0224).
+- **Speed of the `v0.2.24` series** against stock `v0.2.24` kernels, SQ-20, 10 alternating pairs, DSpark off: +36.2 ± 0.05 % short decode (40.9 → 55.6 tok/s), +35.6 ± 0.21 % 10k decode (38.1 → 51.7 tok/s) and +18.3 ± 0.04 % 10k prefill (802 → 949 tok/s). Both builds carry our measurement hooks; the hook-free build was not timed. On the 8-bit pack the build measures the same as our unpublished v0.2.23 port (−0.16 / +0.03 / +0.06 %, all within the standard error).
+- **Quality check of the `v0.2.24` series** (GPQA 50 items, IFEval 100 prompts, served through `strata serve`, the same hooked build): SQ-20 40/50 and 89/100, the 8-bit pack 39/50 and 90/100, against our older stock result of 39/50 and 86/100. Both pass. No stock `v0.2.24` build was served for this check.
+- **Not checked for the `v0.2.24` series:** an M5 Max, FP8 K/V, DFlash 2, anything with DSpark on, more than one request slot, and the hook-free build itself in the gate, the timing or the quality check.
 
 Changed:
 
 - **The ring bug is fixed upstream.** Issue [#7024](https://github.com/Niko1221/Strata/issues/7024) is closed and PR [#7098](https://github.com/Niko1221/Strata/pull/7098) by Grasseed is merged and part of Strata `v0.2.24`, including the hoisted ring index we suggested in our test report on that PR. The README's section on the bug says so, and patch 39 of the `v0.2.24` series is reduced to two host lines the merged PR does not cover. Patch 39 of the `v0.2.21` series is unchanged and still needed on `v0.2.21`.
-- The README says which series is for which Strata version and which one we recommend (<<TIMING TONIGHT>>), and its compatibility table has one row per series.
+- The README says which series is for which Strata version and which one we recommend (the one for `v0.2.24`), and its compatibility table has one row per series.
 - [CREDITS.md](CREDITS.md): the entry for Grasseed's PR says that it is merged.
-- [tools/strata-t8-pack](tools/strata-t8-pack/README.md): four sentences updated for the new series (the script is unchanged).
+- [tools/strata-t8-pack](tools/strata-t8-pack/README.md): a few sentences and one table row updated for the new series (the script is unchanged).
 
 ## v1.2.0+strata-0.2.21 (2026-12-02)
 

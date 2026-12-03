@@ -14,7 +14,15 @@ Each commit message says what the patch changes and carries `Candidate:`, `Writt
 
 ## Speed
 
-<<TIMING TONIGHT>> Not measured yet for this series. The numbers in the main README are for the v0.2.21 series.
+Measured in the night of 2026-12-02 to 12-03 on an M3 Max (64 GB) on its 140 W charger, DSpark off, the SQ-20 file of Strata 0.2.21 and 0.2.22, 10 alternating pairs after a 9-minute warm-up. **Both binaries carry our measurement hooks** (inert in a timing run): a development build of the same 41 changes, against stock v0.2.24 kernels with the same hooks. The hook-free build that `apply.sh` produces was not timed.
+
+| Case | Stock v0.2.24 kernels | This series | Gain |
+|---|---:|---:|---:|
+| Short decode | 40.9 tok/s | 55.6 tok/s | +36.2 ± 0.05 % |
+| 10k decode | 38.1 tok/s | 51.7 tok/s | +35.6 ± 0.21 % |
+| 10k prefill | 802 tok/s | 949 tok/s | +18.3 ± 0.04 % |
+
+On the 8-bit pack SQ-20-T8-U6 the same build measures the same as our unpublished v0.2.23 port with 41 patches (short decode −0.16 ± 0.17 %, 10k decode +0.03 ± 0.19 %, 10k prefill +0.06 ± 0.08 %; about 69.8 and 64.0 tok/s decode, 913 tok/s prefill). That pack was not timed against stock v0.2.24 kernels. The other speed numbers in the main README are for the v0.2.21 series.
 
 ## What changed against the v0.2.21 series
 
@@ -47,21 +55,21 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 ## What was checked
 
 - **The series applies and builds.** On a fresh clone of `v0.2.24` from GitHub, `apply.sh` applied all 41 patches with `git am`; the resulting tree is identical to the development branch the series was exported from, the engine built from it reports version 0.1.72, and the binary is byte-identical to the development build of that branch.
-- **Correctness gate on an M3 Max (64 GB), 2026-12-02, DSpark off, FP16 K/V, one request slot,** on two packs: SQ-20 (the file of Strata 0.2.21 and 0.2.22) and the 8-bit pack SQ-20-T8-U6. The gate ran on a development build of the same 41 changes that also contains our measurement hooks (it differs from this series in two files, `ink_main.cpp` and `ink_metal_runner.h`), against stock v0.2.24 kernels with the same hooks:
-  - **Prefill is byte-identical to stock v0.2.24** on all three prefill dumps of each pack (a 2,048-token prompt in chunks of 512; the last row of each chunk for a 2,048-token and for a 10,000-token prompt).
-  - **Single-token decode is not bit-identical to stock** (several patches reorder floating-point sums) **and passed the per-visit check**: with stock's state injected at every layer visit, the relative error of each visit's output had a 99th percentile of `7.7e-6` on SQ-20 (largest `1.1e-4`) and `7.9e-6` on SQ-20-T8-U6. On SQ-20-T8-U6 one cell was at `5.7e-2`: the known near-tie between the 8th and 9th routed expert at one position (described in the main README), which the gate recognises and exempts. The long-context window (256 single-token steps after a 9,744-token prefill) matched on both packs. Mean change of the next-token NLL on the decode texts: −0.0015 nats on both packs.
-- **The path for more than 64 logit rows** (patch 41's guard) was checked on our v0.2.23 port, which has the same guard, not again on v0.2.24: 128-row dense dumps were byte-identical to the port without patches 40 and 41 on both packs.
+- **Correctness gate on an M3 Max (64 GB), 2026-12-02 and 12-03, DSpark off, FP16 K/V, one request slot,** on three packs: SQ-20 (the file of Strata 0.2.21 and 0.2.22), the 8-bit pack SQ-20-T8-U6 built from it, and `Inkling-2-Mini-SQv2-20.strata` (the SQ-20 file that Strata 0.2.23 and 0.2.24 download). The gate ran on a development build of the same 41 changes that also contains our measurement hooks (it differs from this series in two files, `ink_main.cpp` and `ink_metal_runner.h`), against stock v0.2.24 kernels with the same hooks:
+  - **Prefill is byte-identical to stock v0.2.24** on all three prefill dumps of each of the three packs (a 2,048-token prompt in chunks of 512; the last row of each chunk for a 2,048-token and for a 10,000-token prompt).
+  - **Single-token decode is not bit-identical to stock** (several patches reorder floating-point sums) **and passed the per-visit check**: with stock's state injected at every layer visit, the relative error of each visit's output had a 99th percentile of `7.7e-6` on SQ-20 and on SQv2-20 (largest `1.1e-4`; the two files hold the same model tensors and gave the same numbers) and `7.9e-6` on SQ-20-T8-U6. On SQ-20-T8-U6 one cell was at `5.7e-2`: the known near-tie between the 8th and 9th routed expert at one position (described in the main README), which the gate recognises and exempts. The long-context window (256 single-token steps after a 9,744-token prefill) matched on all three packs. Mean change of the next-token NLL on the decode texts: −0.0015 nats on each.
+- **The path for more than 64 logit rows** (patch 41's guard), 2026-12-03, on SQ-20 and SQ-20-T8-U6: a 128-row dump of one step from the hooked v0.2.24 build is byte-identical to the same dump from our v0.2.23 port with 41 patches, and the rows of a 64-row dump ending at position 127 are byte-identical to the same rows of the 128-row dump. The comparison is with the v0.2.23 port, not with stock v0.2.24; on v0.2.23 the 128-row dump had been byte-identical with and without patches 40 and 41.
+- **Quality check, 2026-12-03,** the same hooked build served through `strata serve` (drafter off, one slot, temperature 1.0) on our frozen slice of 50 GPQA Diamond items and 100 IFEval prompts: SQ-20 scored 40/50 and 89/100, SQ-20-T8-U6 39/50 and 90/100. The reference is our older stock result, 39/50 and 86/100; both runs pass the paired test against it. No stock v0.2.24 build was served for this check, and the server layer was Strata's Control 0.1.68, not the 0.1.72 of v0.2.24. This check only catches gross damage. The table is in [docs/results.md](../../docs/results.md#the-patch-series-for-strata-v0224).
 - Upstream's static check for the G13 index pattern passes on the patched tree.
 
 ## What was not checked
 
-- **Speed.** <<TIMING TONIGHT>>
 - **An M5 Max**, in its default mode or in the opt-in fast and exact modes. The guards above were written by reading the code.
 - **FP8 K/V** (`--kv fp8`) on any machine. No numerical run.
 - **DFlash 2** (it loads only on an M5 Max) and **DSpark**: every check ran with the drafter off.
-- The build of this series without hooks was not itself put through the gate; the hooked build of the same changes was.
-- More than one request slot, quality runs (GPQA, IFEval) and prompts beyond 10,000 tokens on v0.2.24. Those checks exist for the v0.2.21 series only.
-- Strata's newer SQ-20 file (`Inkling-2-Mini-SQv2-20.strata`, which v0.2.23 and v0.2.24 download) as the pack under the gate. It holds the same model tensors as the older file.
+- The build of this series without hooks was not itself put through the gate, the timing or the quality check; the hooked build of the same changes was.
+- More than one request slot, and prompts beyond 10,000 tokens, on v0.2.24. Those checks exist for the v0.2.21 series only.
+- Speed and quality on `Inkling-2-Mini-SQv2-20.strata`: the gate ran on it, the timing and the quality check used the older SQ-20 file. A pack built by tools/strata-t8-pack from the SQv2-20 file was not run on this series.
 - Other Macs.
 
 ## Apply and build
