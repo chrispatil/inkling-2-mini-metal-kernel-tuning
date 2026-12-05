@@ -1,9 +1,13 @@
-From 4d1b9b5d5eb6c81d6d17758408587fa40b0f9c4f Mon Sep 17 00:00:00 2001
+From 58c17a2b79c1b1b9b3b2d07bd7796079a066fefc Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 49/51] metal: reject undersized invariant wide RMSNorm
- pipelines
+Subject: [PATCH 49/51] metal: check thread capacity for invariant wide RMSNorm
 
+Reject the step if single-token decode selects the wide reduction but
+the row-indexed pipeline cannot dispatch 1,024 threads. Falling back to
+the narrow reduction would silently change the arithmetic.
+
+Written-by: GPT-6.2 Astra (OpenAI)
 ---
  engine/src/inkling2/metal/ink_metal_runner.h | 4 ++++
  1 file changed, 4 insertions(+)
@@ -23,6 +27,3 @@ index 793a33b25..a33a95657 100644
  
          auto push_copy = [&](const mtl::Arg& src, const mtl::Arg& dst, int n_floats) {
              mtl::Dispatch d;
--- 
-2.54.0 (Apple Git-157)
-

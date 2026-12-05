@@ -1,7 +1,7 @@
 From 0bdc05f899a7447df3ad6bc6649bbe8ece6c0903 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 08:45:21 -0500
-Subject: [PATCH 04/41] metal: use 16 instead of 8 split-K attention partitions
+Subject: [PATCH 04/51] metal: use 16 instead of 8 split-K attention partitions
  for one row
 
 128 threadgroups instead of 64 and shorter serial key loops for single-

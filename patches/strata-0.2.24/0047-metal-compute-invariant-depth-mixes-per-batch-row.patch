@@ -1,11 +1,14 @@
-From 437ea9e78a861b1a865bc3c707670c9f0e358d64 Mon Sep 17 00:00:00 2001
+From 58f71ea95a7c3db01f86ad1786da5d1ccb00162e Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
 Subject: [PATCH 47/51] metal: compute invariant depth mixes per batch row
 
-With verify_m1_match and 2 to 8 rows, the three depth mixes of a visit (attention, MLP, message) and the final mix run the one-row ink_mix_pair_scores / ink_mix_pair_apply(_wide) arithmetic per row, on new row-indexed twins (grid z of the scores kernel, grid y of the apply kernels; the same wide-or-narrow choice as one row). The apply twins also write each row's inverse RMS of unnormed mix outputs for the controller fusion (T4). Scores and RMS scratch hold up to 8 rows, part p of an M-row step at p * M parts. One-row kernels, one-row dispatches and the switch-off dispatch list are unchanged; scratch is larger.
+Give each row separate scratch for its saved-state scores and inverse
+RMS values. Apply the single-row depth mix and its matching wide or
+narrow reduction to each query, including cross-pass messages and the
+final normalization.
 
-Needs member bool verify_m1_match from PR #7639. Not built, not run.
+Written-by: Claude Sonnet 5.5 (Anthropic)
 ---
  engine/src/inkling2/metal/ink_metal_ops.metal | 117 ++++++++++++++++++
  engine/src/inkling2/metal/ink_metal_runner.h  |  43 +++++--
@@ -248,6 +251,3 @@ index 559968005..cc334d7df 100644
                          ds.push_back(std::move(dm));
                      } else {
                          push_mix_scores(dm, bank_n, nq, kMixMsg, false);
--- 
-2.54.0 (Apple Git-157)
-

@@ -1,7 +1,7 @@
 From 6c80aee7b9886f63c216e0429d27e2488df2e754 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 23:59:46 -0500
-Subject: [PATCH 34/41] metal: add an unmasked fast path to local prefill
+Subject: [PATCH 34/51] metal: add an unmasked fast path to local prefill
  attention
 
 Interior blocks of sliding-window attention (88% of them) skip masking

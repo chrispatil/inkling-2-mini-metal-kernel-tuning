@@ -1,7 +1,7 @@
 From df5c2ea301496288b8bcc5f7a9f4835bc2c2830a Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 12:25:57 -0500
-Subject: [PATCH 29/41] metal: commit the first decode dispatches while
+Subject: [PATCH 29/51] metal: commit the first decode dispatches while
  encoding the rest
 
 A single-token step is two command buffers; the first 64 dispatches (to

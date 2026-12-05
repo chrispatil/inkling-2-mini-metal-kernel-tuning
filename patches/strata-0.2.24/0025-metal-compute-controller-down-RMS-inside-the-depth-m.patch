@@ -1,7 +1,7 @@
 From 1fe5edc621d635e34960caa09e56a09beb6f5ba6 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 07:35:39 -0500
-Subject: [PATCH 25/41] metal: compute controller-down RMS inside the depth-mix
+Subject: [PATCH 25/51] metal: compute controller-down RMS inside the depth-mix
  apply
 
 The apply kernel also sums the squares the controller down projection

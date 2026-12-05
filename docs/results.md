@@ -334,7 +334,7 @@ The 10 patches behind `STRATA_INK_M_INVARIANT=1` eliminate every batch-dependent
 
 #### Correctness checks on the `v1.4.0` publication build (2026-12-05)
 
-Hook-free 51-patch binary (`84aee78d0`, SHA-256 `98c0cd72…`), M3 Max 64 GB, FP16 K/V, `--draft off`:
+Hook-free 51-patch binary (`84aee78d0`, SHA-256 `98c0cd72…`; exported series head `64d2ee62e` has the identical tree `d2561d3a42…`), M3 Max 64 GB, FP16 K/V, `--draft off`:
 - **`--spec-check 32` (`t300`, `t254` crossing position 256, `long3072`) on SQ-20 and T8-U6:** switch ON returned `identical` across all M2/M3/M4/M8 windows in **6 of 6** cases (including `t254`, where stock + `#7639` + `R4` + `U2` still differs at M3/M4/M8 with max |Δlogit| `3.6e-4`–`7.2e-4`). Switch OFF matched the 41-patch control (`dba620e30` tree) on plain/speculative fingerprints and all four window lines in **6 of 6** cases.
 - **Bytewise multi-slot parity (separate instrumented harness build `60e3268e4` of the same 51-patch tree):** **7/7** fixed-prompt slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4` spanning position 256, `low4`, `mixed` prefill+decode) matched each slot's solo reference byte for byte on **both** SQ-20 and T8-U6.
 - **Long-context ring check (`--ring-check 32`, batch 64, context 65,536, T8-U6, hook-free build):** 20k `ok` (633 rows, KL median `1.5e-4`, max `0.074`, top-1 `98.9 %`); 32k `ok` (1,008 rows, KL median `5.6e-4`, max `0.075`, top-1 `98.2 %`).

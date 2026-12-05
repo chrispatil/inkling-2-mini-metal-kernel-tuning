@@ -1,10 +1,18 @@
-From da7fb30ce79dd4821df7cc2e24c2304b0f209f6a Mon Sep 17 00:00:00 2001
+From 856838682f01abc17a97e7611742d5d4304e83ed Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 42/51] metal: port opt-in BF16 batch-invariant verify windows
- from #7639
+Subject: [PATCH 42/51] metal: use single-row BF16 accumulation in invariant
+ windows
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
-Port the two Metal file changes in d14debd82 by HundredBillion onto the hooked 0.2.24 tuned head. No settings-register or serving changes; the switch remains opt-in.
+Honor STRATA_INK_M_INVARIANT=1 for small BF16 batches. Give each row the
+same dot-product grouping and SIMD reduction as a single-token step,
+including the vocabulary projection. Avoid the matrix paths that would
+otherwise round differently. Based on HundredBillion’s Strata PR #7639.
+
+Written-by: HundredBillion
 ---
  .../src/inkling2/metal/ink_metal_codecs.metal | 42 +++++++++++++++++++
  engine/src/inkling2/metal/ink_metal_runner.h  | 24 ++++++++---
@@ -141,6 +149,3 @@ index 2d5350ba1..05054b5c2 100644
              const int i8_mm_min_m = []() {
                  const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
                  return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;
--- 
-2.54.0 (Apple Git-157)
-

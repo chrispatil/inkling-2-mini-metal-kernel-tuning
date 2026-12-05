@@ -1,7 +1,7 @@
 From 48d4df1dcfacef23b8869f14802e739d87cd385a Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 00:48:00 -0500
-Subject: [PATCH 13/41] metal: reuse the one-token dispatch list across decode
+Subject: [PATCH 13/51] metal: reuse the one-token dispatch list across decode
  steps
 
 Rebuilding about 1,300 dispatches per token (string lookups, heap

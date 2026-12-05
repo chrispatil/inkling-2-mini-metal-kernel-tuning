@@ -1,12 +1,13 @@
-From 566186e5da7198ab6b91f7d3f0d64f446b580145 Mon Sep 17 00:00:00 2001
+From 60705409e00a48b6fa6ba992c948ffa02f5652a6 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
 Subject: [PATCH 46/51] metal: run wide RMSNorm per row in invariant windows
 
-With verify_m1_match, M in 2..8 now uses ink_rms_norm_wide_rows (one 1024-thread group per row, the same
-reduction as ink_rms_norm_wide_m1) at the three call sites where the one-token step uses the wide kernel: the first
-visit's attn_norm, the three controller-output input norms (Q/K/V), and the controller-gated mlp_norm. The wide-or-256
-choice is the one-row pipeline's thread limit, so both shapes pick the same. M=1 and verify_m1_match off are unchanged.
+When single-token RMSNorm uses a 1,024-thread group, use the same
+strided accumulation and SIMD reduction for each row of an invariant
+window. Keep the existing narrow path when single-token decode uses it.
+
+Written-by: Claude Sonnet 5.5 (Anthropic)
 ---
  engine/src/inkling2/metal/ink_metal_ops.metal | 24 +++++++++++++++++++
  engine/src/inkling2/metal/ink_metal_runner.h  | 11 +++++++--
@@ -104,6 +105,3 @@ index d3e4c770f..559968005 100644
                      ds.push_back(std::move(dn));
                  }
              }
--- 
-2.54.0 (Apple Git-157)
-

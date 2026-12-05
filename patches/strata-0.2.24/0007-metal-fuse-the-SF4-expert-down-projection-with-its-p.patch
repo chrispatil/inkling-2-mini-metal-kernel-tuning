@@ -1,7 +1,7 @@
 From 436bf96adb0ca697469f5b958331c4cd6459b41b Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 16:25:20 -0500
-Subject: [PATCH 07/41] metal: fuse the SF4 expert down projection with its
+Subject: [PATCH 07/51] metal: fuse the SF4 expert down projection with its
  post-processing
 
 One threadgroup owns eight channels across all eight SF4 experts and

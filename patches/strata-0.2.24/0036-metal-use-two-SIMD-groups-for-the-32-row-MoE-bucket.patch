@@ -1,7 +1,7 @@
 From 2247f309749107b35461c275f377b0ec94f8221a Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 05:00:20 -0500
-Subject: [PATCH 36/41] metal: use two SIMD groups for the 32-row MoE bucket
+Subject: [PATCH 36/51] metal: use two SIMD groups for the 32-row MoE bucket
 
 Extends the two-SIMD-group (64-thread) schedule to the 32-row bucket;
 SLM stays at 8 KB. Results are identical.

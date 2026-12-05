@@ -8,7 +8,7 @@ Versions follow the scheme in the [README](README.md#versions-and-updates): the 
 
 Added:
 
-- **10 opt-in parity patches (`0042`–`0051`) in [patches/strata-0.2.24/](patches/strata-0.2.24/README.md)** (51 patches total, base `v0.2.24`, engine `0.1.72`):
+- **10 opt-in parity patches (`0042`–`0051`) in [patches/strata-0.2.24/](patches/strata-0.2.24/README.md)** (51 patches total, base `v0.2.24`, engine `0.1.72`, exported from cleaned publication head `64d2ee62e` whose tree `d2561d3a42…` matches tested build `84aee78d0`; patches `0001`–`0041` were re-exported so all headers read `[PATCH nn/51]` uniformly and differ from `v1.3.0` only in that single header line):
   - patch 42: ports the Metal BF16 batch-invariant verify windows and `STRATA_INK_M_INVARIANT` switch from upstream [PR #7639](https://github.com/Niko1221/Strata/pull/7639) by HundredBillion;
   - patch 43 (`U2`): keeps the `S6_K` output layer in GEMV order for 5–16 logit rows (discrepancy identified by [Starwaves1](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7369630728));
   - patches 44–49 (`T1`–`T5` + pipeline guard): multi-row (`M = 2..8`) invariant twins of our five tuned one-row kernels (16-part split-K attention, cooperative small projections, wide 1,024-thread RMSNorm plus a thread-limit guard, per-pair depth mixes, and fused controller down projection);

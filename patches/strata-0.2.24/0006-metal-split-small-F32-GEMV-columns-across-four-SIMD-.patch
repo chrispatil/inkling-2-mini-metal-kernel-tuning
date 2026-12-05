@@ -1,7 +1,7 @@
 From cf2edf6d820bd7fb56a9b8687f6dff4581e819a5 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 15:38:12 -0500
-Subject: [PATCH 06/41] metal: split small F32 GEMV columns across four SIMD
+Subject: [PATCH 06/51] metal: split small F32 GEMV columns across four SIMD
  groups (M=1)
 
 Router and controller-down GEMVs use one threadgroup per row, four SIMD

@@ -1,7 +1,7 @@
 From dc969026c08bc3a966faab8471bfd6b245618177 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:07:43 -0500
-Subject: [PATCH 26/41] metal: select top-8 experts inside the SF4 gate/up
+Subject: [PATCH 26/51] metal: select top-8 experts inside the SF4 gate/up
  kernel
 
 Each gate/up SIMD group does the selection it needs, so the plan kernel

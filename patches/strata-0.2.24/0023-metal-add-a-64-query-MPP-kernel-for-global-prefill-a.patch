@@ -1,7 +1,7 @@
 From 6b1590cee64aaa346bbf8f3c8e1cdcfc9b51bc79 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 06:52:13 -0500
-Subject: [PATCH 23/41] metal: add a 64-query MPP kernel for global prefill
+Subject: [PATCH 23/51] metal: add a 64-query MPP kernel for global prefill
  attention
 
 BQ=64 with 256 threads halves K/V staging reads for global attention

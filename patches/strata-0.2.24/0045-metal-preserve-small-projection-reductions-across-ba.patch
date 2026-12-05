@@ -1,9 +1,14 @@
-From 344d0972fc2cb17a990fdee7cbd7c72deb0d6367 Mon Sep 17 00:00:00 2001
+From ee609f02773af0862a87cc22f65386d3af7372d7 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 45/51] metal: preserve cooperative small projection order for
- invariant rows
+Subject: [PATCH 45/51] metal: preserve small projection reductions across
+ batch rows
 
+Dispatch one 128-thread group per matrix row and input row for eligible
+small F32 products and their lossless BF16 views. Keep the four partial
+sums and their final addition in single-token order.
+
+Written-by: Claude Sonnet 5.5 (Anthropic)
 ---
  .../src/inkling2/metal/ink_metal_codecs.metal | 36 +++++++++++++++++++
  engine/src/inkling2/metal/ink_metal_runner.h  | 18 ++++++++--
@@ -127,6 +132,3 @@ index 36d64102b..d3e4c770f 100644
          push_linear(ds, ti, mod->tw(name), x_arg, y_arg, N, K, M, barrier, exact_f32);
      }
  
--- 
-2.54.0 (Apple Git-157)
-

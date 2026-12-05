@@ -1,7 +1,7 @@
 From d97eb825196c6d7215fc02bf0f04d6c8f41d3c3d Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 13:07:55 -0500
-Subject: [PATCH 30/41] metal: decode MPP SF4 nibbles with two-lane FP16 bit
+Subject: [PATCH 30/51] metal: decode MPP SF4 nibbles with two-lane FP16 bit
  placement
 
 Replaces 32 indexed table lookups per thread with 32-bit bit placement

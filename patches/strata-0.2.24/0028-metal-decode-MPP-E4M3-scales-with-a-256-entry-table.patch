@@ -1,7 +1,7 @@
 From d8b567e42bf2282c828712f1f2857550f0bef568 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 09:18:32 -0500
-Subject: [PATCH 28/41] metal: decode MPP E4M3 scales with a 256-entry table
+Subject: [PATCH 28/51] metal: decode MPP E4M3 scales with a 256-entry table
 
 An exact constant table (checked bit-identical for all 256 codes)
 replaces the branchy conversion in prefill dequant, which is ALU-bound

@@ -1,7 +1,7 @@
 From b97e6bcf1abd9496b8117c99f2701f3fb51f4652 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 08:50:18 -0500
-Subject: [PATCH 27/41] metal: fuse the prefill AttnRes state passes
+Subject: [PATCH 27/51] metal: fuse the prefill AttnRes state passes
 
 Each state vector is read once to accumulate the RMS and all query dot
 products together, cutting barriers from up to 88 to 2. Same loops and

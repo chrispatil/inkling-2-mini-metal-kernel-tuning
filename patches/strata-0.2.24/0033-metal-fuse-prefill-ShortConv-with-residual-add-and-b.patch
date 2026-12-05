@@ -1,7 +1,7 @@
 From 54fb060b8126aeb9ba272bd58b4cb91f3eea5f7b Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 18:26:04 -0500
-Subject: [PATCH 33/41] metal: fuse prefill ShortConv with residual add and
+Subject: [PATCH 33/51] metal: fuse prefill ShortConv with residual add and
  block save
 
 For attention and MLP outputs, removes 104 dispatches and about 900 MB

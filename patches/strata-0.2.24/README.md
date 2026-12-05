@@ -9,13 +9,13 @@ A series of **51 patches** to [Strata](https://github.com/Niko1221/Strata) v0.2.
   - **Patch 42 (`#7639`):** ports HundredBillion's opt-in Metal BF16 batch-invariant verify windows.
   - **Patch 43 (`U2`):** keeps the `S6_K` output head on its GEMV order for 5–16 requested logit rows (discrepancy identified by Starwaves1).
   - **Patches 44–48 (`T1`–`T5`):** multi-row (`M = 2..8`) invariant twins of our five tuned one-row kernels (`T1` 16-part split-K attention at every position, `T5` cooperative small F32/BF16 projections, `T2` wide 1,024-thread RMSNorm, `T3` per-pair depth mixes, `T4` fused controller down projection).
-  - **Patch 49 (`T2` guard):** falls back safely if a GPU grants fewer than 1,024 threads for the invariant wide RMSNorm pipeline.
+  - **Patch 49 (`T2` guard):** rejects the step if single-token decode uses the 1,024-thread wide RMSNorm but the row-indexed invariant pipeline cannot dispatch 1,024 threads (avoiding a silent fallback that would change the arithmetic).
   - **Patch 50 (`U7`):** isolates leading singleton decode slots from mixed prompt batches in invariant mode so a decoding request never shares a GPU call with another request's prompt rows.
   - **Patch 51 (`R4`):** register-blocks four output rows at once in the invariant `Q8_ROW` multi-row kernel while preserving exact `mv1` per-row lane order (reusing activation loads across four outputs).
 
 Two later loop patches (`#42 fable-025` and `#43 astra-044r`) are deliberately **not** in this series because quiet re-measures did not confirm a gain.
 
-Patches 1–41 carry `Candidate:`, `Written-by:` and `Ported-to:` trailers, and the gains quoted in their commit messages are the original measurements on Strata v0.2.21 (each against the build before that patch, not measurements of this series).
+All 51 patches carry `Written-by:` trailers; patches 1–41 are unchanged in content from `v1.3.0` (differing only in their `[PATCH nn/51]` header line) and carry `Candidate:` and `Ported-to:` trailers whose quoted gains are the original measurements on Strata v0.2.21 (each against the build before that patch, not measurements of this series).
 
 - **Base:** tag `v0.2.24` (commit `70ac2f246`).
 - **Files touched:** `engine/src/inkling2/metal/ink_metal_{codecs,ops,mpp}.metal`, `ink_metal_runner.h`, `ink_metal_common.h`, `ink_metal_backend.mm` (patches 41 and 50), and `engine/metal/src/mtl_rt.{h,mm}`. Nothing else: no weight format, sampler, tokenizer, server or app code.
@@ -95,7 +95,7 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 
 ## What was checked
 
-- **The 51-patch series applies cleanly.** Applying `0001`–`0051` with `git am` onto `v0.2.24` reproduces the exact verified publication tree (`84aee78d0`, tree `d2561d3a42…`).
+- **The 51-patch series applies cleanly.** Applying `0001`–`0051` with `git am` onto `v0.2.24` reproduces the exact publication tree (`64d2ee62e`, tree `d2561d3a42…`, identical to the tested build `84aee78d0`).
 - **v1.4.0 hook-free publication checks (2026-12-05, M3 Max 64 GB, FP16 K/V, DSpark off):**
   - `--spec-check 32` on `t300`, `t254` (crossing position 256), and `long3072` on both SQ-20 and T8-U6: switch ON returned `identical` in all 6 cases (M2/M3/M4/M8); switch OFF matched the 41-patch control's fingerprints and all four window lines in all 6 cases.
   - Bytewise slot parity (via a separate instrumented harness build of the same 51-patch tree): 7/7 multi-slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4`, `low4`, `mixed`) identical on both SQ-20 and T8-U6.

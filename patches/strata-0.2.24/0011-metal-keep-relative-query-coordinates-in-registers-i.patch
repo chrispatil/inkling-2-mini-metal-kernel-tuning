@@ -1,7 +1,7 @@
 From eaf5cb7e50cf66b064698b1bad787e64826f7b75 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 19:43:44 -0500
-Subject: [PATCH 11/41] metal: keep relative-query coordinates in registers in
+Subject: [PATCH 11/51] metal: keep relative-query coordinates in registers in
  split-K attn
 
 The three coordinates stay in lane registers across the key loop instead

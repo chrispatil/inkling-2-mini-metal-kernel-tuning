@@ -1,10 +1,19 @@
-From 84aee78d037060b96b0b9a34e6cffabed912bcb3 Mon Sep 17 00:00:00 2001
+From 64d2ee62ebc4a56d47a2055e65f94b84c73cdb1b Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:15:24 -0800
-Subject: [PATCH 51/51] metal: block invariant Q8_ROW dot products across four
- output rows
+Subject: [PATCH 51/51] metal: share Q8_ROW inputs across four invariant output
+ rows
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
 
-Register-block four outputs in the invariant M=2..8 path per the #7639 policy by HundredBillion and the Q8 order issue identified by Starwaves1. Retain the published 256-thread M=1 launch unchanged; small invariant batches may use 64 threads without changing per-row lane order.
+Specialize batches of two to eight rows and reuse each input stripe for
+four output channels. Preserve the single-token lane assignment, dot
+grouping, SIMD sum and final row scale. This extends HundredBillion’s
+invariant-window policy in Strata PR #7639 to the Q8_ROW ordering issue
+reported by Starwaves1.
+
+Written-by: GPT-6.2 Astra (OpenAI)
 ---
  .../src/inkling2/metal/ink_metal_codecs.metal | 54 +++++++++++++++++++
  engine/src/inkling2/metal/ink_metal_runner.h  | 11 +++-
@@ -111,6 +120,3 @@ index a33a95657..d820ea8df 100644
              } else if (M >= 2 && M <= 8 && N >= 32768 && !(m5.active && m5.exact_verify_m1_match)) {
                  d.p = &p_lin_q8_mm8;
                  d.grid[0] = (uint32_t)((N + 63) / 64);
--- 
-2.54.0 (Apple Git-157)
-

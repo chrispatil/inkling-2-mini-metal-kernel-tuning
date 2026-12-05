@@ -1,7 +1,7 @@
 From 8e1a17f581a2c3db4f4c1fe650805e3da127908b Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 01:31:45 -0500
-Subject: [PATCH 16/41] metal: fuse controller RMS-cat into the rank-64 down
+Subject: [PATCH 16/51] metal: fuse controller RMS-cat into the rank-64 down
  projection
 
 Each row group of the down projection computes the two input RMS values
