@@ -1,0 +1,100 @@
+From 27d7013ca7b71852f82390f84e1111f8498140a6 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 44/51] metal: use sixteen attention partitions per invariant
+ decode row
+
+The tuned one-row step always runs ink_relpos_gqa_splitk with 16 parts
+and the SIMD-shuffle reducer; the multi-row step ran one-pass below
+position 256 and 8 parts above it. With verify_m1_match and 2 to 8 rows
+(non-tree, M-row path), take the one-row kernels at every position.
+
+The producer now reads its part count from InkAttnArgs.splitk_parts
+(the old pad field) instead of deriving it from A.M, so host and Metal
+no longer decide it twice. The host sets 16 for M == 1 and for the new
+predicate, 8 otherwise; every dispatch that exists today keeps its part
+count. Switch off, M == 1 and M above 8 are unchanged.
+
+Part scratch (32 x 8 parts per head) holds 8 rows x 16 parts.
+Not built, not run.
+---
+ engine/src/inkling2/metal/ink_metal_common.h  | 2 +-
+ engine/src/inkling2/metal/ink_metal_ops.metal | 8 ++++----
+ engine/src/inkling2/metal/ink_metal_runner.h  | 8 ++++++--
+ 3 files changed, 11 insertions(+), 7 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_common.h b/engine/src/inkling2/metal/ink_metal_common.h
+index 825e91db3..6e376edad 100644
+--- a/engine/src/inkling2/metal/ink_metal_common.h
++++ b/engine/src/inkling2/metal/ink_metal_common.h
+@@ -217,7 +217,7 @@ struct InkAttnArgs {
+     int32_t kv_stride;   // per-slot KV capacity in tokens (SWA ring >= swa_win + max_batch, 64-aligned, capped at max_ctx; max_ctx for global)
+     int32_t kv_fp8;      // 0 = FP16, 1 = FP8_E4M3
+     float scale;         // 1 / sqrt(128)
+-    int32_t pad;
++    int32_t splitk_parts; // split-K part count, set by the host (the one-pass kernel ignores it)
+ };
+ static_assert(sizeof(InkAttnArgs) == 32, "InkAttnArgs must be 32 B");
+ 
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 4035240c5..4e266c262 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -1242,7 +1242,7 @@ struct InkAttnArgs {
+     int kv_stride;
+     int kv_fp8;
+     float scale;
+-    int pad;
++    int splitk_parts;
+ };
+ 
+ kernel void ink_relpos_sink_gqa(
+@@ -1339,7 +1339,7 @@ kernel void ink_relpos_sink_gqa(
+ }
+ 
+ // ============================================================================
+-// 6b. GQA-Grouped 3-Q-per-KV Split-K Flash-Decoding (S_PARTS = 8!)
++// 6b. GQA-Grouped 3-Q-per-KV Split-K Flash-Decoding (S_PARTS = A.splitk_parts: 8 or 16)
+ //     - 3x LESS KV DRAM bandwidth (loads K & V ONCE for all 3 Q heads per KV head!)
+ //     - 8x MORE threadgroups (64 TGs for M=1, 512 TGs for M=8 -> saturates all 40 cores!)
+ //     - Cuts decode attention at P=1024/2048 by ~10-15x with exact FP32 online softmax!
+@@ -1358,7 +1358,7 @@ kernel void ink_relpos_gqa_splitk(
+     uint3 tgp  [[threadgroup_position_in_grid]],
+     uint sg    [[simdgroup_index_in_threadgroup]],
+     uint lane  [[thread_index_in_simdgroup]]) {
+-    const int S_PARTS = A.M == 1 ? 16 : 8;
++    const int S_PARTS = A.splitk_parts;
+     threadgroup float sh_m[3][4];
+     threadgroup float sh_l[3][4];
+     threadgroup float sh_o[3][4 * INK_HD];
+@@ -1460,7 +1460,7 @@ kernel void ink_relpos_gqa_splitk(
+ 
+ 
+ 
+-// Merge S_PARTS=8 splits + exact deferred attention sink + sigmoid(gate)
++// Merge S_PARTS (8 or 16) splits + exact deferred attention sink + sigmoid(gate)
+ // grid (M, 24, 1), 128 threads
+ kernel void ink_relpos_gqa_splitk_reduce(
+     device const float* part_o    [[buffer(0)]],  // [M, 24, 8, 128]
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 784cacc4d..36d64102b 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2266,8 +2266,12 @@ struct InkMetalRunner {
+                         int max_p = 0;
+                         for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
+                         const int splitk_min_p = is_apple10 ? 64 : 256;
+-                        if (M == 1 || (M <= 32 && max_p >= splitk_min_p)) {
+-                            const int parts = M == 1 ? 16 : 8;
++                        // Under the M-invariance switch, 2 to 8 rows take the one-row kernels (16 parts at every position) so each
++                        // row matches an M == 1 step. Part scratch (b_attn_part_*) holds 32 x 8 parts per head: 8 rows x 16 parts fits.
++                        const bool m1_order = M == 1 || (verify_m1_match && M >= 2 && M <= 8);
++                        if (m1_order || (M <= 32 && max_p >= splitk_min_p)) {
++                            const int parts = m1_order ? 16 : 8;
++                            aa.splitk_parts = parts;
+                             mtl::Dispatch d1;
+                             d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+                             d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = (uint32_t)parts; d1.tg[0] = 128;
+-- 
+2.54.0 (Apple Git-157)
+

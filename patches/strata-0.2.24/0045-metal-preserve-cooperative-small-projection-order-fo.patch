@@ -1,0 +1,132 @@
+From 344d0972fc2cb17a990fdee7cbd7c72deb0d6367 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 45/51] metal: preserve cooperative small projection order for
+ invariant rows
+
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal | 36 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 18 ++++++++--
+ 2 files changed, 52 insertions(+), 2 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index 6e3d35364..564c7eb6b 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -1314,6 +1314,24 @@ kernel void ink_exact_bf16_f32_mv1(
+     if (tid == 0) Y[row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+ }
+ 
++// ink_exact_bf16_f32_mv1 for M rows (2..8, STRATA_INK_M_INVARIANT): the same expressions and sum order, one threadgroup per (row, token).
++kernel void ink_exact_bf16_f32_mv_rows(
++    device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]], constant int& K [[buffer(4)]],
++    constant int& M [[buffer(5)]], uint2 tgp [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    const uint row = tgp.x, m = tgp.y;
++    threadgroup float partial[4];
++    device const ushort4* w = (device const ushort4*)(W + size_t(row) * K);
++    device const float4* x = (device const float4*)(X + size_t(m) * K);
++    float a = 0.0f;
++    for (int k = int(tid); k < K/4; k += 128) a += dot(bf16x4_to_f32(w[k]), x[k]);
++    const float p = simd_sum(a);
++    if ((tid & 31) == 0) partial[tid >> 5] = p;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) Y[size_t(m) * N + row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
++}
++
+ kernel void ink_linear_f32(
+     device const float* W [[buffer(0)]],
+     device const float* X [[buffer(1)]],
+@@ -1369,6 +1387,24 @@ kernel void ink_f32_coop_row(
+     if (tid == 0) Y[row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+ }
+ 
++// ink_f32_coop_row for M rows (2..8, STRATA_INK_M_INVARIANT): the same expressions and sum order, one threadgroup per (row, token).
++kernel void ink_f32_coop_rows(
++    device const float* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]], constant int& K [[buffer(4)]],
++    constant int& M [[buffer(5)]], uint2 tgp [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    const uint row = tgp.x, m = tgp.y;
++    threadgroup float partial[4];
++    device const float4* w = (device const float4*)(W + size_t(row) * K);
++    device const float4* x = (device const float4*)(X + size_t(m) * K);
++    float a = 0.0f;
++    for (int k = int(tid); k < K/4; k += 128) a += dot(w[k], x[k]);
++    const float p = simd_sum(a);
++    if ((tid & 31) == 0) partial[tid >> 5] = p;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) Y[size_t(m) * N + row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
++}
++
+ // --- Exact FP32 simdgroup_float8x8 Tiled GEMM (BM=32, BN=32, BK=16, 4 SGs = 128 threads, ZERO FP16 truncation!)
+ // Used for MoE router at M >= 64 -> ~70x faster than serial ink_linear_f32 with exact FP32 routing!
+ kernel void ink_linear_f32_exact_mm(
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 36d64102b..d3e4c770f 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -162,7 +162,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_bf16_wo_sconv_res_m1, p_q8row_wo_sconv_res_m1;
+     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
+-    mtl::Pipeline p_linear_exact_bf16, p_ctrl_gf_exact_bf16;
++    mtl::Pipeline p_linear_exact_bf16, p_linear_exact_bf16_rows, p_ctrl_gf_exact_bf16;
+     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
+     mtl::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
+     mtl::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
+@@ -190,7 +190,7 @@ struct InkMetalRunner {
+     std::string ops_src_text;
+     mtl::Pipeline p_router_topk8, p_router_topk8_plan_m1, p_softcap, p_argmax_rows;
+ 
+-    mtl::Pipeline p_f32_coop_row;
++    mtl::Pipeline p_f32_coop_row, p_f32_coop_rows;
+     mtl::Pipeline p_rms_norm_wide_m1;
+     mtl::Pipeline p_dsp_mix, p_dsp_ctx_kv, p_dsp_ctx_kv_tree, p_dsp_ctx_kv_tree_commit, p_dsp_init_bf16, p_dsp_init_q8;
+     mtl::Pipeline p_dsp_qk_rope, p_dsp_attn, p_dsp_swiglu;
+@@ -346,6 +346,7 @@ struct InkMetalRunner {
+         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
+         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
+         p_linear_exact_bf16 = cx->pipeline(lib_codecs, "ink_exact_bf16_f32_mv1");
++        p_linear_exact_bf16_rows = cx->pipeline(lib_codecs, "ink_exact_bf16_f32_mv_rows");
+         p_ctrl_gf_exact_bf16 = cx->pipeline(lib_ops, "ink_ctrl_gf_exact_bf16");
+         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
+         p_lin_f32_exact_mm = cx->pipeline(lib_codecs, "ink_linear_f32_exact_mm");
+@@ -358,6 +359,7 @@ struct InkMetalRunner {
+         p_unemb_argmax_m_sk6  = cx->pipeline(lib_codecs, "ink_unembed_argmax_m_sk6");
+         p_argmax_part_m       = cx->pipeline(lib_codecs, "ink_argmax_part_reduce_m");
+         p_f32_coop_row = cx->pipeline(lib_codecs, "ink_f32_coop_row");
++        p_f32_coop_rows = cx->pipeline(lib_codecs, "ink_f32_coop_rows");
+         for (int f : {2, 3, 4, 5, 6, 8}) {
+             p_lin_sk[f] = cx->pipeline(lib_codecs, "ink_linear_sk_mv_" + std::to_string(f));
+         }
+@@ -1261,6 +1263,9 @@ struct InkMetalRunner {
+                 d.tg[0] = 128;
+             } else if (M == 1 && N <= 128 && K >= 1024 && (K % 4 == 0)) {
+                 d.p = &p_f32_coop_row; d.grid[0] = (uint32_t)N; d.tg[0] = 128;
++            } else if (verify_m1_match && M >= 2 && M <= 8 && N <= 128 && K >= 1024 && (K % 4 == 0)) {
++                // Same per-row order as the one-row kernel above, so a row's result does not depend on M.
++                d.p = &p_f32_coop_rows; d.grid[0] = (uint32_t)N; d.grid[1] = (uint32_t)M; d.tg[0] = 128;
+             } else {
+                 d.p = &p_lin_f32;
+                 d.grid[0] = (uint32_t)((N + 3) / 4);
+@@ -1318,6 +1323,15 @@ struct InkMetalRunner {
+             ds.push_back(std::move(d));
+             return;
+         }
++        if (!m5.active && verify_m1_match && M >= 2 && M <= 8 && N <= 128 && K >= 1024 && (K % 4 == 0) && ti.exact_bf16.ptr) {
++            // Same per-row order as the one-row branch above, so a row's result does not depend on M.
++            mtl::Dispatch d;
++            d.p = &p_linear_exact_bf16_rows; d.barrier = barrier;
++            d.grid[0] = (uint32_t)N; d.grid[1] = (uint32_t)M; d.tg[0] = 128;
++            d.args = {mtl::Arg::B(ti.exact_bf16), x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
++            ds.push_back(std::move(d));
++            return;
++        }
+         push_linear(ds, ti, mod->tw(name), x_arg, y_arg, N, K, M, barrier, exact_f32);
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

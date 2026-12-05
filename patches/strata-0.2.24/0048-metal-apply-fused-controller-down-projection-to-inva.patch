@@ -1,0 +1,114 @@
+From 673b4f050e09dce622ed35f048f1518c6bf9f505 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 48/51] metal: apply fused controller down projection to
+ invariant rows
+
+With verify_m1_match and 2 to 8 rows, a loop controller whose down matrix has a lossless BF16 view runs the one-row fused ink_ctrl_cat_down_bf16_m1 arithmetic per row, on the new ink_ctrl_cat_down_bf16_rows (grid y = row). It scales each row's cur and msg by the inverse RMS that T3's row-indexed mix apply kernels wrote for that row, instead of building the cat vector. It covers the three concurrent controllers of a visit and the MLP controller. One-row path and the switch-off dispatch list are unchanged.
+
+Depends on parity-t3 (RMS scratch per row) and on member bool verify_m1_match from PR #7639. Not built, not run.
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 28 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 17 ++++++-----
+ 2 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 115ceadb4..2313817a6 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -672,6 +672,34 @@ kernel void ink_ctrl_cat_down_bf16_m1(
+     if (tid == 0) gate[row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
+ }
+ 
++// ink_ctrl_cat_down_bf16_m1 for row m of an M-row step (grid y): cur and msg rows at m * INK_D, the inverse RMS of
++// row m at rix + 4 * m (the layout of ink_mix_pair_apply_rows), the gate row at m * rows. Same arithmetic per row.
++kernel void ink_ctrl_cat_down_bf16_rows(
++    device const float* cur [[buffer(0)]], device const float* msg [[buffer(1)]],
++    device const ushort* W [[buffer(2)]], device float* gate [[buffer(3)]],
++    device const float* rms [[buffer(4)]], constant int2& rix [[buffer(5)]],
++    uint2 tgp [[threadgroup_position_in_grid]], uint2 ngrid [[threadgroups_per_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    const uint row = tgp.x, m = tgp.y;
++    threadgroup float partial[4];
++    const float invc = rms[rix.x + m * 4], invm = rms[rix.y + m * 4];
++
++    device const ushort4* w = (device const ushort4*)(W + size_t(row) * (2 * INK_D));
++    device const float4* c4 = (device const float4*)(cur + size_t(m) * INK_D);
++    device const float4* m4 = (device const float4*)(msg + size_t(m) * INK_D);
++    float a = 0.0f;
++    for (int k = int(tid); k < INK_D / 2; k += 128) {
++        float4 x;
++        if (k < INK_D / 4) x = c4[k] * invc;
++        else x = m4[k - INK_D / 4] * invm;
++        a += dot(as_type<float4>(uint4(w[k]) << 16), x);
++    }
++    const float p = simd_sum(a);
++    if ((tid & 31u) == 0u) partial[tid >> 5] = p;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) gate[size_t(m) * ngrid.x + row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
++}
++
+ // grid (M, 1, 1), 256 threads
+ kernel void ink_ctrl_apply_norm(
+     device const float* cur_buf  [[buffer(0)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index cc334d7df..793a33b25 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -170,7 +170,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
+     mtl::Pipeline p_moe_gu_sf4_route_m1;
+     mtl::Pipeline p_sf4_dn_post_m1;
+-    mtl::Pipeline p_ctrl_cat_down_bf16_m1;
++    mtl::Pipeline p_ctrl_cat_down_bf16_m1, p_ctrl_cat_down_bf16_rows;
+     mtl::Pipeline p_moe_gu_sk2, p_moe_dn_sk2, p_moe_gu_sk3, p_moe_dn_sk3, p_moe_gu_sk4, p_moe_dn_sk4, p_moe_gu_sk5, p_moe_dn_sk5;
+     mtl::Pipeline p_moe_gu_mm_sf4, p_moe_dn_mm_sf4, p_moe_gu_mm_mx8, p_moe_dn_mm_mx8, p_moe_gu_mm_gen, p_moe_dn_mm_gen;
+     int layer_homog_gu[24]{};
+@@ -462,6 +462,7 @@ struct InkMetalRunner {
+         p_mix_pair_apply_wide_rows = cx->pipeline(lib_ops, "ink_mix_pair_apply_wide_rows");
+         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
+         p_ctrl_cat_down_bf16_m1 = cx->pipeline(lib_ops, "ink_ctrl_cat_down_bf16_m1");
++        p_ctrl_cat_down_bf16_rows = cx->pipeline(lib_ops, "ink_ctrl_cat_down_bf16_rows");
+         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
+         p_ctrl_gf_64          = cx->pipeline(lib_ops, "ink_ctrl_gf_64");
+         p_ctrl_fuse_norm      = cx->pipeline(lib_ops, "ink_ctrl_fuse_norm");
+@@ -1678,9 +1679,9 @@ struct InkMetalRunner {
+             const bool is_swa = (c.is_swa[ip] != 0);
+             const int save_ring = (step.record_verify_ring && n_active_slots == 1 && M <= 8) ? 1 : 0;
+ 
+-            // Single-token controller whose down matrix has a lossless BF16 view: cat and down run as one dispatch.
++            // Single-token (or verify_m1_match, 2 to 8 rows) controller whose down matrix has a lossless BF16 view: cat and down run as one dispatch.
+             auto ctrl_down_view = [&](const char* ctrl) -> const InkTensorInfo* {
+-                if (M != 1) return nullptr;
++                if (!mix_pair) return nullptr;
+                 const auto& ti = mod->man.get(p + ".controllers." + ctrl + ".down_weight");
+                 return (ti.exact_bf16.ptr && ti.cols() == 2 * D && ti.rows() <= 128) ? &ti : nullptr;
+             };
+@@ -1743,9 +1744,10 @@ struct InkMetalRunner {
+                     mtl::Dispatch d;
+                     d.barrier = (j == 0);
+                     if (fuse_cd) {
+-                        d.p = &p_ctrl_cat_down_bf16_m1; d.grid[0] = (uint32_t)cd_view[j]->rows(); d.tg[0] = 128;
++                        d.p = m1_rows ? &p_ctrl_cat_down_bf16_rows : &p_ctrl_cat_down_bf16_m1;
++                        d.grid[0] = (uint32_t)cd_view[j]->rows(); d.grid[1] = (uint32_t)M; d.tg[0] = 128;
+                         // inverse RMS of the two inputs: written by the applies of the attention mix (query 0 or j) and the message mix (query j)
+-                        const int32_t rix[2] = {kMixAttn * 4 + (is_swa ? 0 : j), kMixMsg * 4 + j};
++                        const int32_t rix[2] = {kMixAttn * M * 4 + (is_swa ? 0 : j), kMixMsg * M * 4 + j};
+                         d.args = {mtl::Arg::B(b_in3, src_off), mtl::Arg::B(b_msgs, moff), mtl::Arg::B(cd_view[j]->exact_bf16),
+                                   mtl::Arg::B(b_ctrl_gate, (size_t)j * (size_t)M * c.gate_rank * 4),
+                                   mtl::Arg::B(b_mix_rms), mtl::Arg::V(rix)};
+@@ -2456,8 +2458,9 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d;
+                     if (const InkTensorInfo* dv = ctrl_down_view("mlp")) {
+-                        d.p = &p_ctrl_cat_down_bf16_m1; d.grid[0] = (uint32_t)dv->rows(); d.tg[0] = 128;
+-                        const int32_t rix[2] = {kMixMlp * 4, kMixMsg * 4 + 3};
++                        d.p = m1_rows ? &p_ctrl_cat_down_bf16_rows : &p_ctrl_cat_down_bf16_m1;
++                        d.grid[0] = (uint32_t)dv->rows(); d.grid[1] = (uint32_t)M; d.tg[0] = 128;
++                        const int32_t rix[2] = {kMixMlp * M * 4, kMixMsg * M * 4 + 3};
+                         d.args = {mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_msgs, (size_t)3 * M_stride * 4),
+                                   mtl::Arg::B(dv->exact_bf16), mtl::Arg::B(b_ctrl_gate),
+                                   mtl::Arg::B(b_mix_rms), mtl::Arg::V(rix)};
+-- 
+2.54.0 (Apple Git-157)
+

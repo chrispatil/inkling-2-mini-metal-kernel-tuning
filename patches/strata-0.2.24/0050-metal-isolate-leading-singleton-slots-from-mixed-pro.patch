@@ -1,0 +1,55 @@
+From 1bd3626eaba384f54fff53b03092264981e877ab Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:45 -0800
+Subject: [PATCH 50/51] metal: isolate leading singleton slots from mixed
+ prompt batches in invariant mode
+
+---
+ .../src/inkling2/metal/ink_metal_backend.mm   | 31 +++++++++++++++++++
+ 1 file changed, 31 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_backend.mm b/engine/src/inkling2/metal/ink_metal_backend.mm
+index 909db9dbe..64f8bf026 100644
+--- a/engine/src/inkling2/metal/ink_metal_backend.mm
++++ b/engine/src/inkling2/metal/ink_metal_backend.mm
+@@ -438,6 +438,37 @@ bool restore_prompt_checkpoint(int slot, int seq_len) override {
+ 
+     bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_out, std::string& err) override {
+         if (batch.n_tokens <= 0) return true;
++        // U7 (design/parity-map.md, section 9), only with STRATA_INK_M_INVARIANT=1: the serve loop puts one decode row per decoding slot first and the
++        // prompt rows of other slots behind them. The leading rows of slots that have exactly one row in the batch run as a call of their own, the
++        // rest as a second call, so a decode row never shares a dispatch list with another slot's prompt rows. The slots of the two calls are
++        // disjoint; the logits come back in the batch's row order, as before. Off: one call, today's bytes.
++        if (runner_.verify_m1_match && !taps_out && batch.n_tokens >= 2) {
++            std::unordered_map<int, int> rows_of;
++            for (int i = 0; i < batch.n_tokens; ++i) ++rows_of[batch.slot_ids[i]];
++            int lead = 0;
++            while (lead < batch.n_tokens && rows_of[batch.slot_ids[lead]] == 1) ++lead;
++            if (lead > 0 && lead < batch.n_tokens) {
++                const int V = mod_.man.c.vocab_unpadded;
++                int out_row = 0;
++                for (int part = 0; part < 2; ++part) {
++                    const int i0 = part == 0 ? 0 : lead, i1 = part == 0 ? lead : batch.n_tokens;
++                    StepBatch sub;
++                    sub.capture_taps = batch.capture_taps;
++                    sub.img_embeds = batch.img_embeds;
++                    sub.sampled_rows = batch.sampled_rows;
++                    int sub_want = 0;
++                    for (int k = i0; k < i1; ++k) {
++                        const bool wl = batch.want_logits[k] != 0;
++                        if (wl) ++sub_want;
++                        sub.push(batch.slot_ids[k], batch.pos[k], batch.token_ids[k], wl, batch.img_embed_idx[k]);
++                    }
++                    float* sub_lg = (logits_out && sub_want > 0) ? (logits_out + (size_t)out_row * V) : nullptr;
++                    if (!forward_batch(sub, sub_lg, nullptr, err)) return false;   // neither part splits again: all its slots have one row, or its first slot has several
++                    out_row += sub_want;
++                }
++                return true;
++            }
++        }
+         // Auto-slice oversized batches or batches whose per-slot span would wrap the SWA KV ring
+         // and overwrite live keys still needed by earlier queries in the same chunk.
+         int slice_cap = runner_.max_batch;
+-- 
+2.54.0 (Apple Git-157)
+

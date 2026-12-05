@@ -1,16 +1,44 @@
 # Inkling Metal kernel patches for Strata v0.2.24
 
-A series of 41 patches to [Strata](https://github.com/Niko1221/Strata) v0.2.24 that make the Inkling 2 Mini Metal engine (`strata-inkling`, engine version 0.1.72) faster on Apple Silicon, with the model, the weight pack and the sampler unchanged. It is the [39-patch series for v0.2.21](../strata-0.2.21/README.md) carried over to v0.2.24, plus two patches kept later by the same loop (build, numerical gate against stock, paired benchmark):
+A series of **51 patches** to [Strata](https://github.com/Niko1221/Strata) v0.2.24 that make the Inkling 2 Mini Metal engine (`strata-inkling`, engine version 0.1.72) faster on Apple Silicon—and add an **opt-in batch-invariant parity switch** (`STRATA_INK_M_INVARIANT=1`)—with the model, the weight pack and the sampler unchanged.
 
-- **Patch 40, `fable-024-q8row-wo-sconv-res`:** the fused attention output projection of patch 15 for packs that store that matrix in 8 bits (`Q8_ROW`), such as the experimental pack built by [tools/strata-t8-pack](../../tools/strata-t8-pack/README.md). No path changes on SQ-20.
-- **Patch 41, `neon-t8-001-last-visit-tail-trim`:** on the last layer visit of a multi-row prefill step, the work whose result is never read again is skipped.
+- **Patches 1–41 (kernel speed, always active):** the [39-patch series for v0.2.21](../strata-0.2.21/README.md) carried over to v0.2.24 (with patch 39 reduced because v0.2.24 merged upstream's ring fix), plus two patches kept later by the loop:
+  - **Patch 40, `fable-024-q8row-wo-sconv-res`:** fused attention output projection for packs that store that matrix as `Q8_ROW` (such as the experimental pack built by [tools/strata-t8-pack](../../tools/strata-t8-pack/README.md)). No path changes on SQ-20.
+  - **Patch 41, `neon-t8-001-last-visit-tail-trim`:** skips unread work on the last layer visit of a multi-row prefill step.
+- **Patches 42–51 (opt-in parity switch, new in `v1.4.0`):** all gated behind `STRATA_INK_M_INVARIANT=1` (switch name from upstream [PR #7639](https://github.com/Niko1221/Strata/pull/7639) by HundredBillion). With the switch off, outputs match the 41-patch `v1.3.0` build exactly. With the switch on, multi-row decode steps (2–8 rows) and mixed steps run the exact per-row arithmetic of a solo one-token step:
+  - **Patch 42 (`#7639`):** ports HundredBillion's opt-in Metal BF16 batch-invariant verify windows.
+  - **Patch 43 (`U2`):** keeps the `S6_K` output head on its GEMV order for 5–16 requested logit rows (discrepancy identified by Starwaves1).
+  - **Patches 44–48 (`T1`–`T5`):** multi-row (`M = 2..8`) invariant twins of our five tuned one-row kernels (`T1` 16-part split-K attention at every position, `T5` cooperative small F32/BF16 projections, `T2` wide 1,024-thread RMSNorm, `T3` per-pair depth mixes, `T4` fused controller down projection).
+  - **Patch 49 (`T2` guard):** falls back safely if a GPU grants fewer than 1,024 threads for the invariant wide RMSNorm pipeline.
+  - **Patch 50 (`U7`):** isolates leading singleton decode slots from mixed prompt batches in invariant mode so a decoding request never shares a GPU call with another request's prompt rows.
+  - **Patch 51 (`R4`):** register-blocks four output rows at once in the invariant `Q8_ROW` multi-row kernel while preserving exact `mv1` per-row lane order (reusing activation loads across four outputs).
 
-Each commit message says what the patch changes and carries `Candidate:`, `Written-by:` and `Ported-to:` trailers naming the loop candidate, the model that wrote the patch (GPT-6.2 Astra from OpenAI, Claude Fable 5.2 from Anthropic, Gemini 4 Neon from Google) and this base. **The gains quoted in the commit messages are the original measurements on Strata v0.2.21**, each against the build before that patch. They are not measurements of this series.
+Two later loop patches (`#42 fable-025` and `#43 astra-044r`) are deliberately **not** in this series because quiet re-measures did not confirm a gain.
+
+Patches 1–41 carry `Candidate:`, `Written-by:` and `Ported-to:` trailers, and the gains quoted in their commit messages are the original measurements on Strata v0.2.21 (each against the build before that patch, not measurements of this series).
 
 - **Base:** tag `v0.2.24` (commit `70ac2f246`).
-- **Files touched:** `engine/src/inkling2/metal/ink_metal_{codecs,ops,mpp}.metal`, `ink_metal_runner.h`, `ink_metal_common.h`, `ink_metal_backend.mm` (one line, patch 41), and `engine/metal/src/mtl_rt.{h,mm}`. Nothing else: no weight format, sampler, tokenizer, server or app code.
+- **Files touched:** `engine/src/inkling2/metal/ink_metal_{codecs,ops,mpp}.metal`, `ink_metal_runner.h`, `ink_metal_common.h`, `ink_metal_backend.mm` (patches 41 and 50), and `engine/metal/src/mtl_rt.{h,mm}`. Nothing else: no weight format, sampler, tokenizer, server or app code.
 - **No test or measurement hooks** are in the series.
-- The patches are numbered in the order they were kept; apply them in order.
+- Apply the patches in order (`0001`–`0051`).
+
+## How to turn the parity switch on
+
+Set `STRATA_INK_M_INVARIANT=1` in the engine's environment—either on the command line:
+
+```bash
+STRATA_INK_M_INVARIANT=1 ./build-inkling/strata-inkling ...
+```
+
+or inside a `strata serve` JSON config (Strata v0.2.24 Control merges `env` over the inherited environment):
+
+```json
+"env": {
+  "STRATA_INK_M_INVARIANT": "1"
+}
+```
+
+Leave it unset (or `0`) for the default `v1.3.0` behavior.
 
 ## Speed
 
@@ -22,7 +50,20 @@ Measured in the night of 2026-12-02 to 12-03 on an M3 Max (64 GB) on its 140 W c
 | 10k decode | 38.1 tok/s | 51.7 tok/s | +35.6 ± 0.21 % |
 | 10k prefill | 802 tok/s | 949 tok/s | +18.3 ± 0.04 % |
 
-On the 8-bit pack SQ-20-T8-U6 the same build measures the same as our unpublished v0.2.23 port with 41 patches (short decode −0.16 ± 0.17 %, 10k decode +0.03 ± 0.19 %, 10k prefill +0.06 ± 0.08 %; about 69.8 and 64.0 tok/s decode, 913 tok/s prefill). That pack was not timed against stock v0.2.24 kernels. The other speed numbers in the main README are for the v0.2.21 series.
+On the 8-bit pack SQ-20-T8-U6 the same build measures the same as our unpublished v0.2.23 port with 41 patches (short decode −0.16 ± 0.17 %, 10k decode +0.03 ± 0.19 %, 10k prefill +0.06 ± 0.08 %; about 69.8 and 64.0 tok/s decode, 913 tok/s prefill). That pack was not timed against stock v0.2.24 kernels.
+
+**`v1.4.0` hook-free publication build (all 51 patches, `STRATA_INK_M_INVARIANT=1`) vs official shipped Strata v0.2.24 (`0.1.72`) with SQ-20**, measured 2026-12-05 on the same M3 Max (5 alternating pairs after a ~10-minute warm-up soak, native `--bench --prompt-len N --gen 256 --parallel P --chunk 512 --max-context 16384 --kv fp16 --draft off`; **both runs conservatively flagged noisy** because non-loopback network counters rose 6–22 MB per pair; synthetic prompts, not live `strata serve`):
+
+| Case | Shipped stock SQ-20 | 51 patches + SQ-20 (switch on) | 51 patches + T8-U6 (switch on; engine + pack) |
+|---|---:|---:|---:|
+| 1 req, 128-tok decode | 40.8 tok/s | 55.3 (**+35.4 ± 0.34 %**) | 73.9 (**+81.1 ± 0.21 %**) |
+| 1 req, 10k decode | 38.1 tok/s | 51.9 (**+36.3 ± 0.12 %**) | 67.2 (**+76.6 ± 0.71 %**, noisy SE) |
+| 1 req, 10k prefill | 831.9 tok/s | 981.9 (**+18.0 ± 0.04 %**) | 982.4 (**+18.1 ± 0.03 %**) |
+| 2 reqs, 128-tok aggregate decode | 64.4 / 64.3 | 77.9 (**+20.9 ± 0.07 %**) | 91.6 (**+42.6 ± 0.05 %**) |
+| 4 reqs, 128-tok aggregate decode | 92.8 / 92.9 | 111.5 (**+20.2 ± 0.004 %**) | 124.6 (**+34.2 ± 0.29 %**) |
+| 8 reqs, 128-tok aggregate decode | 111.3 / 111.5 | 128.0 (**+15.0 ± 0.41 %**, noisy SE) | 133.9 (**+20.1 ± 1.01 %**, noisy SE & unsteady) |
+
+Full tables and caveats are in [docs/results.md](../../docs/results.md#batch-invariant-parity-switch-v140-strata-v0224).
 
 ## What changed against the v0.2.21 series
 
@@ -54,7 +95,13 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 
 ## What was checked
 
-- **The series applies and builds.** On a fresh clone of `v0.2.24` from GitHub, `apply.sh` applied all 41 patches with `git am`; the resulting tree is identical to the development branch the series was exported from, the engine built from it reports version 0.1.72, and the binary is byte-identical to the development build of that branch.
+- **The 51-patch series applies cleanly.** Applying `0001`–`0051` with `git am` onto `v0.2.24` reproduces the exact verified publication tree (`84aee78d0`, tree `d2561d3a42…`).
+- **v1.4.0 hook-free publication checks (2026-12-05, M3 Max 64 GB, FP16 K/V, DSpark off):**
+  - `--spec-check 32` on `t300`, `t254` (crossing position 256), and `long3072` on both SQ-20 and T8-U6: switch ON returned `identical` in all 6 cases (M2/M3/M4/M8); switch OFF matched the 41-patch control's fingerprints and all four window lines in all 6 cases.
+  - Bytewise slot parity (via a separate instrumented harness build of the same 51-patch tree): 7/7 multi-slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4`, `low4`, `mixed`) identical on both SQ-20 and T8-U6.
+  - T8-U6 `--ring-check 32` (batch 64, context 65,536): 20k `ok` (KL median `1.5e-4`, top-1 `98.9 %`) and 32k `ok` (KL median `5.6e-4`, top-1 `98.2 %`).
+  - Live `strata serve` parallel-2 check (2026-12-03, earlier U7 build before R4, 20 overlapping prompt pairs on T8-U6, greedy 512 tokens): **40/40** answers matched solo byte-for-byte with the switch on, vs **10/40** with it off.
+- **Earlier 41-patch `v1.3.0` checks** (2026-12-02/03, hooked build):
 - **Correctness gate on an M3 Max (64 GB), 2026-12-02 and 12-03, DSpark off, FP16 K/V, one request slot,** on three packs: SQ-20 (the file of Strata 0.2.21 and 0.2.22), the 8-bit pack SQ-20-T8-U6 built from it, and `Inkling-2-Mini-SQv2-20.strata` (the SQ-20 file that Strata 0.2.23 and 0.2.24 download). The gate ran on a development build of the same 41 changes that also contains our measurement hooks (it differs from this series in two files, `ink_main.cpp` and `ink_metal_runner.h`), against stock v0.2.24 kernels with the same hooks:
   - **Prefill is byte-identical to stock v0.2.24** on all three prefill dumps of each of the three packs (a 2,048-token prompt in chunks of 512; the last row of each chunk for a 2,048-token and for a 10,000-token prompt).
   - **Single-token decode is not bit-identical to stock** (several patches reorder floating-point sums) **and passed the per-visit check**: with stock's state injected at every layer visit, the relative error of each visit's output had a 99th percentile of `7.7e-6` on SQ-20 and on SQv2-20 (largest `1.1e-4`; the two files hold the same model tensors and gave the same numbers) and `7.9e-6` on SQ-20-T8-U6. On SQ-20-T8-U6 one cell was at `5.7e-2`: the known near-tie between the 8th and 9th routed expert at one position (described in the main README), which the gate recognises and exempts. The long-context window (256 single-token steps after a 9,744-token prefill) matched on all three packs. Mean change of the next-token NLL on the decode texts: −0.0015 nats on each.
@@ -67,8 +114,9 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 - **An M5 Max**, in its default mode or in the opt-in fast and exact modes. The guards above were written by reading the code.
 - **FP8 K/V** (`--kv fp8`) on any machine. No numerical run.
 - **DFlash 2** (it loads only on an M5 Max) and **DSpark**: every check ran with the drafter off.
-- The build of this series without hooks was not itself put through the gate, the timing or the quality check; the hooked build of the same changes was.
-- More than one request slot, and prompts beyond 10,000 tokens, on v0.2.24. Those checks exist for the v0.2.21 series only.
+- The 51-patch hook-free build was timed (native bench above) and passed `--spec-check` and 20k/32k `--ring-check`, but the full per-visit gate and GPQA/IFEval quality slice ran on the 41-patch hooked build (with switch off, the 51-patch build matches the 41-patch control on all `--spec-check` fingerprints and windows); bytewise multi-slot checks used a separate instrumented build of the 51-patch tree.
+- Live DSpark drafting is not made batch-invariant on this Mac (tree verify steps use their own attention kernel) and remains off.
+- Live multi-slot prompt prefill on long prompts: in a single `pa-local` measurement, two simultaneous 20k-token prompts took longer in total than running them one after the other because Strata's multi-request prompt path is slower and does not share prefixes across slots.
 - Speed and quality on `Inkling-2-Mini-SQv2-20.strata`: the gate ran on it, the timing and the quality check used the older SQ-20 file. A pack built by tools/strata-t8-pack from the SQv2-20 file was not run on this series.
 - Other Macs.
 

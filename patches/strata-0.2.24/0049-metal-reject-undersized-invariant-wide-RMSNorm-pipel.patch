@@ -1,0 +1,28 @@
+From 4d1b9b5d5eb6c81d6d17758408587fa40b0f9c4f Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 49/51] metal: reject undersized invariant wide RMSNorm
+ pipelines
+
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 793a33b25..a33a95657 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1605,6 +1605,10 @@ struct InkMetalRunner {
+         const bool rms_wide_ok = p_rms_norm_wide_m1.max_threads >= 1024;
+         const bool rms_wide = (M == 1 && rms_wide_ok);
+         const bool rms_wide_rows = (verify_m1_match && M >= 2 && M <= 8 && rms_wide_ok);
++        if (rms_wide_rows && p_rms_norm_wide_rows.max_threads < 1024) {
++            err = "verify_m1_match: row-indexed wide RMSNorm needs 1024 threads";
++            return false;
++        }
+ 
+         auto push_copy = [&](const mtl::Arg& src, const mtl::Arg& dst, int n_floats) {
+             mtl::Dispatch d;
+-- 
+2.54.0 (Apple Git-157)
+
