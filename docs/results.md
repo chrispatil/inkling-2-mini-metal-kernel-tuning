@@ -317,6 +317,77 @@ No unanswered GPQA item and no truncated response in either run. Between the two
 
 **Not checked on `v0.2.24`:** an M5 Max (default mode, and the opt-in fast and exact modes), FP8 K/V, DFlash 2, anything with DSpark on, more than one request slot, and the hook-free build itself in the gate, the timing or the quality check. The series has guards that keep upstream's code for those hardware and format paths where our patches would have replaced it; the guards were written by reading the code, and other patches of the series still run in those modes. The list is in the [series README](../patches/strata-0.2.24/README.md).
 
+## Batch-invariant parity switch (v1.4.0, Strata v0.2.24)
+
+**Published in `v1.4.0` as patches `0042`–`0051` in [`patches/strata-0.2.24/`](../patches/strata-0.2.24/README.md)** (51 patches total on tag `v0.2.24`, engine `0.1.72`). All 10 new commits are gated behind `STRATA_INK_M_INVARIANT=1` (switch name from upstream [PR #7639](https://github.com/Niko1221/Strata/pull/7639) by HundredBillion). With the switch off, outputs match the 41-patch `v1.3.0` build exactly.
+
+### Why outputs drifted with batching, and what the 10 patches fix
+
+When two or more rows share one GPU step (several requests decoding together, a request decoding while another reads a prompt, or a verify window), stock Strata selects multi-row kernels whose floating-point reductions run in a different order than the one-row (`M = 1`) kernels. Last-digit differences in the logits occasionally flip the winning token, after which the rest of the reply diverges. In our live parallel-2 server test on `SQ-20-T8-U6` (20 overlapping prompt pairs, greedy temperature 0, 512-token cap), **only 10 of 40 answers** matched running each prompt alone when the switch was off; with the switch on, **40 of 40 matched byte for byte**.
+
+The 10 patches behind `STRATA_INK_M_INVARIANT=1` eliminate every batch-dependent arithmetic path we found on Metal (`design/parity-map.md`):
+- **Patch 42 (`#7639`):** HundredBillion's opt-in BF16 batch-invariant verify windows (fixes SQ-20 `M = 2..8` BF16 projections and BF16 unembed).
+- **Patch 43 (`U2`):** keeps the `S6_K` output head on its GEMV order for 5–16 requested logit rows ([Starwaves1](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7369630728) identified the `M >= 5` jump).
+- **Patches 44–49 (`T1`–`T5` + guard):** multi-row (`M = 2..8`) invariant twins of our five tuned one-row kernels whose reduction order differs from stock (`T1` 16-part split-K attention at every position, `T5` cooperative small projections, `T2` wide 1,024-thread RMSNorm + patch 49 thread-limit guard, `T3` per-pair depth mixes, `T4` fused controller down projection). Because `T1` uses 16-part split-K at every position, verify windows crossing position 256 are exact on our build, whereas stock + `#7639` still diverges there.
+- **Patch 50 (`U7`):** splits leading singleton decode slots out of mixed prefill/decode batches so a decoding request never shares a GPU call with another request's prompt rows.
+- **Patch 51 (`R4`):** register-blocks four output rows at once in the invariant `Q8_ROW` multi-row kernel (`M = 2..8`) while preserving exact `mv1` per-row lane order. Replacing naive `U1` (which re-read activations per output row and lost −9.6 % at 4 slots / −13.5 % at 8) with `R4` turned the switch into a **net multi-slot speedup** on top of exact parity.
+
+### Correctness checks on the `v1.4.0` publication build (2026-12-05)
+
+Hook-free 51-patch binary (`84aee78d0`, SHA-256 `98c0cd72…`), M3 Max 64 GB, FP16 K/V, `--draft off`:
+- **`--spec-check 32` (`t300`, `t254` crossing position 256, `long3072`) on SQ-20 and T8-U6:** switch ON returned `identical` across all M2/M3/M4/M8 windows in **6 of 6** cases (including `t254`, where stock + `#7639` + `R4` + `U2` still differs at M3/M4/M8 with max |Δlogit| `3.6e-4`–`7.2e-4`). Switch OFF matched the 41-patch control (`dba620e30` tree) on plain/speculative fingerprints and all four window lines in **6 of 6** cases.
+- **Bytewise multi-slot parity (separate instrumented harness build `60e3268e4` of the same 51-patch tree):** **7/7** fixed-prompt slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4` spanning position 256, `low4`, `mixed` prefill+decode) matched each slot's solo reference byte for byte on **both** SQ-20 and T8-U6.
+- **Long-context ring check (`--ring-check 32`, batch 64, context 65,536, T8-U6, hook-free build):** 20k `ok` (633 rows, KL median `1.5e-4`, max `0.074`, top-1 `98.9 %`); 32k `ok` (1,008 rows, KL median `5.6e-4`, max `0.075`, top-1 `98.2 %`).
+- **Live `strata serve` parallel-2 check (2026-12-03, earlier U7 build `e756c427f` before R4, T8-U6, 20 overlapping distinct prompt pairs, greedy temperature 0, 512-token cap, Control `0.1.72`):** switch ON **40/40** answers matched solo byte for byte; switch OFF **10/40** matched (30/40 diverged). On the later `R4` diverse-prompt `strata serve` timing run (T8-U6), switch ON matched same-server ON solos **30/30** (though timed groups had `cache_n=0` while later solos had `cache_n=43–57`).
+
+### Native benchmark: official shipped stock `v0.2.24` (SQ-20) vs `v1.4.0` publication build (switch on)
+
+Measured 2026-12-05 on M3 Max 64 GB, 140 W AC, `caffeinate -i`, daemon-pause wrapper, 5 alternating AB/BA pairs after a ~10-minute uncounted soak. Stock arm = official installed Strata `v0.2.24` engine `0.1.72` (`a65a964a…`) with stock SQ-20; publication arm = hook-free 51-patch binary (`98c0cd72…`) with `STRATA_INK_M_INVARIANT=1`. Same native command on both arms (`--bench --prompt-len N --gen 256 --parallel P --chunk 512 --max-context 16384 --kv fp16 --draft off`; synthetic prompt IDs, not live `strata serve`).
+
+**Noise caveat (both tables):** both runs are **conservatively flagged noisy** because non-loopback network interface counters rose 6.4–17.4 MB per pair (SQ-20 run) and 7.0–22.1 MB per pair (T8-U6 run); no causation was established. Per-case flags are marked in the tables.
+
+**(a) Publication build + SQ-20 (kernel + switch only) vs official stock SQ-20:**
+
+| Case | Stock `0.1.72` SQ-20 | Publication SQ-20 (`M_INVARIANT=1`) | Paired gain ± SE |
+|---|---:|---:|---:|
+| 1 request, 128-tok decode | 40.82 tok/s | 55.28 tok/s | **+35.42 ± 0.34 %** |
+| 1 request, 10k decode | 38.06 tok/s | 51.88 tok/s | **+36.31 ± 0.12 %** |
+| 1 request, 10k prefill | 831.86 tok/s | 981.92 tok/s | **+18.04 ± 0.04 %** |
+| 2 requests, 128-tok aggregate decode | 64.42 tok/s | 77.86 tok/s | **+20.86 ± 0.07 %** |
+| 4 requests, 128-tok aggregate decode | 92.78 tok/s | 111.48 tok/s | **+20.16 ± 0.004 %** *(0.1 tok/s output resolution)* |
+| 8 requests, 128-tok aggregate decode | 111.34 tok/s | 127.98 tok/s | **+14.95 ± 0.41 %** *(noisy SE > 0.4 %)* |
+
+**(b) Publication build + `SQ-20-T8-U6` (changes both engine and pack; does not establish equal quality) vs official stock SQ-20:**
+
+| Case | Stock `0.1.72` SQ-20 | Publication T8-U6 (`M_INVARIANT=1`) | Paired gain ± SE |
+|---|---:|---:|---:|
+| 1 request, 128-tok decode | 40.80 tok/s | 73.90 tok/s | **+81.13 ± 0.21 %** |
+| 1 request, 10k decode | 38.08 tok/s | 67.24 tok/s | **+76.58 ± 0.71 %** *(noisy SE > 0.4 %)* |
+| 1 request, 10k prefill | 831.68 tok/s | 982.38 tok/s | **+18.12 ± 0.03 %** |
+| 2 requests, 128-tok aggregate decode | 64.26 tok/s | 91.62 tok/s | **+42.58 ± 0.05 %** |
+| 4 requests, 128-tok aggregate decode | 92.86 tok/s | 124.58 tok/s | **+34.16 ± 0.29 %** |
+| 8 requests, 128-tok aggregate decode | 111.52 tok/s | 133.88 tok/s | **+20.08 ± 1.01 %** *(noisy SE & unsteady: halves shift −3.30 %)* |
+
+*(An earlier 2026-12-04 native run on the 53-patch parity build `104e4f4cd` with T8-U6 gave almost identical rates: 73.8 / 67.4 / 982.4 at P1 and 91.7 / 124.5 / 133.7 at P2/P4/P8, also flagged noisy for 5–10 MB network deltas.)*
+
+### Switch on vs off attribution and live server timing
+
+In our checkpoint-by-checkpoint attribution on T8-U6 (5 alternating pairs per checkpoint, switch on vs off, same-ID multi-slot `--bench` on an idle Mac, 2026-12-03/04):
+- Naive `U1`/`U2` (serial 4-row `Q8_ROW` without input reuse) slowed multi-slot decode: P2 −0.02 ± 0.11 %, P4 **−9.62 ± 0.10 %**, P8 **−13.51 ± 0.08 %**.
+- Adding our tuned multi-row twins `T1`–`T5` + guard + `U7` recovered P2 to **+17.49 ± 0.10 %** and P4 to **+2.46 ± 0.08 %** (P8 still −8.79 ± 0.24 %).
+- Replacing `U1` with register-blocked `R4` turned switch-on into a clean win at every slot count: on T8-U6, **P2 +30.20 ± 0.08 %**, **P4 +35.90 ± 0.07 %**, **P8 +14.28 ± 0.07 %**; on SQ-20 (clean rerun), **P2 +19.39 ± 0.05 %**, **P4 +22.17 ± 0.03 %**, **P8 +11.79 ± 0.06 %**.
+- On **diverse prompts through `strata serve`** (R4 build, T8-U6, greedy 512-token cap, 5 pairs, conservatively marked noisy for network deltas and one nonzero `backupd` sample): aggregate throughput with switch ON vs OFF rose **+25.64 ± 0.22 %** at P2 (69.3 → 87.1 tok/s; per-request decode 35.3 → 44.6) and **+28.27 ± 0.30 %** at P4 (89.5 → 114.8 tok/s; per-request 23.0 → 29.6, P4 per-request SE 0.50 %).
+- On **stock `v0.2.24` + `#7639` + `R4` + `U2`** alone (no other tuned kernels, T8-U6, native bench, noisy for 4.3–4.6 MB network deltas), switch ON vs OFF still gained **+8.88 ± 0.18 %** at P2, **+13.38 ± 0.10 %** at P4, and **+7.69 ± 0.39 %** at P8.
+- With the switch **off** vs the pre-parity base head (T8-U6, 10 pairs), single-token decode and prefill showed no measurable overhead: short −0.08 ± 0.34 %, 10k −0.29 ± 0.31 %, prefill +0.02 ± 0.06 %.
+
+### Why `#42 fable-025` and `#43 astra-044r` are not in `v1.4.0`
+
+Two T8-loop candidates kept under noisy conditions (`fable-025`, four-row fused `Q8_ROW` `Wo`; `astra-044r`, four-row 64-thread small `Q8_ROW`) were re-measured on quiet 10-pair runs against their `v0.2.24` parents on T8-U6 (2026-12-03/04):
+- **`#42 fable-025`:** first run +0.16 ± 0.18 % short / −0.17 ± 0.25 % 10k / +0.01 ± 0.31 % prefill; authorized rerun +0.31 ± 0.35 % short / −0.58 ± 0.47 % 10k (noisy) / −0.07 ± 0.36 % prefill. Neither met the keep rule.
+- **`#43 astra-044r`:** +0.05 ± 0.40 % short (noisy) / −0.83 ± 1.39 % 10k (noisy) / +0.12 ± 0.26 % prefill (a Time Machine backup started during the run). Gain not confirmed.
+
+Both were therefore omitted from the `v1.4.0` publication series.
+
 ### oMLX 0.8.2 through each server's API
 
 Measured 2026-11-27 on the same Mac: oMLX 0.8.2 (MLX, with its own Inkling 2 model code) against Strata stock and our tuned build, each through its own OpenAI-compatible HTTP API, one server at a time. **The tuned build here is not the released binary:** it is an earlier build of the 39 patches (internal build id `642c02ca5`) in which patch 39 still used a 2,048-row ring instead of the released 1,536-row one. The two rings gave byte-identical logit dumps in separate checks, but the released binary itself was not timed against oMLX. Same streamed chat request on every server within a comparison (a short and a roughly 10,000-token prompt: 49 and 10,071 tokens in the main rows, one or two tokens more in the later sessions because of a different nonce line; 256 generated tokens, no prefix reuse, `reasoning effort low`), 3 blocks per server in rotated order, 3 requests per cell per block; mean of block means ± SE across blocks. oMLX's drafter (MTP) is on by default for this model and was turned off for the main rows.
@@ -340,4 +411,5 @@ The `oQ4e` column was measured in a later session the same day, alternating with
 
 - **`Q8_ROW` unembed offset (latent):** draft PR [`#7505`](https://github.com/Niko1221/Strata/pull/7505) against Strata `main` (opened 2026-11-29), with the reproduction kit, the fix as a patch, and our run's full output in [tools/strata-q8row-check](../tools/strata-q8row-check/README.md). On `main` at `8db8753d5`, 26 of 26 expectations of the kit's check held, including a step that turns DSpark on. Earlier runs with our internal scripts passed on `main` (where no drafter loaded, so that run says nothing about DSpark) and on `v0.2.21`. None of this is a DSpark quality test of the release or of the 8-bit pack. Not run: the DFlash 2 path (needs an M5 Max) and every non-Metal backend.
 - **Local-attention ring overwrite (patch 39): fixed upstream in Strata `v0.2.24`.** Upstream issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) was closed and fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) by Grasseed was merged on 2026-12-02, and `v0.2.24` was released with it the same day. Our validation (2026-11-27) covered the engine part of the PR's original revision `b2496f1d3`, applied to the `v0.2.21` sources, and is in [this comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594), which also suggested hoisting the ring index out of the attention loops. Grasseed added that in a follow-up commit (`727394894`) and later extended the fix to the ring sites that were new in `v0.2.23`; all of it is in the merged PR. We did not test the PR's later revisions on their own. What we have for the merged code is our gate on `v0.2.24`: with stock `v0.2.24` as the reference, our series leaves prefill byte-identical. Our `v0.2.24` series therefore drops the fix (see the section on that series above).
-- The kernel-speed patches themselves have not been proposed upstream yet (as of 2026-12-02).
+- **Batch-invariant Metal parity (PR `#7639`):** we posted two comments on HundredBillion's [PR #7639](https://github.com/Niko1221/Strata/pull/7639): our M3 Max validation with `U1`+`U2` for `Q8_ROW` trunks and `S6_K` output heads ([comment 1](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7392555341), building on [Starwaves1's analysis](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7369630728)), and our register-blocked `R4` replacement showing +8.9 % / +13.4 % / +7.7 % multi-row decode on stock + `#7639` ([comment 2](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7430828472)).
+- **Kernel-tuning findings:** shared upstream as [issue #7528](https://github.com/Niko1221/Strata/issues/7528) (six standalone kernel ideas + 8-bit trunk results, inviting maintainer scope feedback before opening focused PRs).
