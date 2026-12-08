@@ -48,7 +48,7 @@ or inside a `strata serve` JSON config (Strata v0.2.24 Control merges `env` over
 }
 ```
 
-To also enable cross-slot shared-prefix caching, set `STRATA_INKLING_SHARED_PREFIX=1` in **`strata serve`'s own process environment** (for example `STRATA_INKLING_SHARED_PREFIX=1 strata serve --config ...`)—putting it in the JSON config's `"env"` block does nothing, because Control reads it before starting the engine. Leave all of these unset (or `0`) for the default `v1.3.0` behavior.
+To also enable cross-slot shared-prefix caching, set `STRATA_INKLING_SHARED_PREFIX=1` in **`strata serve`'s own process environment** (for example `STRATA_INKLING_SHARED_PREFIX=1 strata serve --config ...`)—putting it in the JSON config's `"env"` block does nothing, because Control reads it before starting the engine. Leaving all of these unset (or `0`) keeps the `v1.3.0` paths (checked on GPU for `k = 0` on 20/20 `T8-U6` answers against our prior internal build; for patches 53–56 off and `SQ-20`, checked by code review and CPU tests).
 
 ## Speed
 
@@ -105,12 +105,12 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 
 ## What was checked
 
-- **The 56-patch series applies cleanly.** Applying `0001`–`0056` with `git am` onto `v0.2.24` reproduces the exact publication tree (`6307f46b45…`; patches `0001`–`0051` still reproduce `d2561d3a42…` verbatim).
-- **v1.5.0 multi-request serving & shared-prefix checks (2026-12-06 to 12-08, M3 Max 64 GB, `T8-U6`, FP16 K/V, `--draft off`, `--parallel 2`, greedy, thinking off):**
-  - Decode priority (`k = 36`, `M = 512`): quiet 18-pair interleaved comparison cut 128- and 384-token first completions by 21.5 s and 23.7 s for +0.9 to +2.6 s on last completion while bounding 1,500-token delay; 10/10 answers matched `k = 0` (and 10/10 with `M = 8` exercising the cap).
+- **The 56-patch series applies cleanly.** Applying `0001`–`0056` with `git am` onto `v0.2.24` reproduces the exact publication tree (`6307f46b45…`; patches `0001`–`0051` still reproduce `d2561d3a42…` verbatim). The published 56-patch binary built cleanly and passed its 7 CPU tests; **[PENDING: GPU check of the published 56-patch binary before tagging]**.
+- **v1.5.0 multi-request serving & shared-prefix checks (2026-12-06 to 12-08, M3 Max 64 GB, `T8-U6`, FP16 K/V, `--draft off`, `--parallel 2`, greedy, thinking off):** all `v1.5.0` timings and checks below ran on internal development builds of the exact same serve and backend source (patches 52–56) on our internal 53-patch base (which differs from this series only by two unpublished `Q8_ROW` kernel candidates), and were gated to exclude Strata Control's solo-promotion re-read bug (`#8524`):
+  - Decode priority (`k = 36`, `M = 512`): quiet 18-pair interleaved comparison cut 128- and 384-token first completions by 21.5 s and 23.7 s, moving the second request's first token +3.8 / +6.7 s and last completion +2.6 / +0.9 s; at 1,500 tokens, first −1.6 s, second first token +11.5 s (vs +31.3 s uncapped), last +7.4 s; 10/10 answers matched `k = 0` (and 10/10 with `M = 8` exercising the cap).
   - Short-read priority (`STRATA_INK_SHORT_READ=512`): 4-start ABBA check cut a 68-token tool follow-up's wait from 22.0–23.4 s to 0.73–0.74 s; 4/4 follow-up answers matched solo.
-  - Cross-slot shared-prefix caching: 33/33 native checks passed with 64/64 logit hashes matching cold reads (19–28 ms GPU copy; 7.6–7.8× faster); real two-agent serve check (~20k tokens, ~18k shared, `STRATA_INKLING_SHARED_PREFIX=1` on `strata serve`) cut the second agent's first token from 45.8 s to 26.1 s (both done by 27.1 s vs 46.6 s).
-  - Long-context native headline (20k / 40k, 1 request, official stock SQ-20 vs tuned `T8-U6`, 10 pairs, conservatively flagged noisy for external network traffic): decode **+61.8 ± 1.0 %** / **+63.7 ± 1.3 %**, prefill **+22.5 ± 2.4 %** / **+21.5 ± 0.8 %** ([details](../../docs/results.md#multi-request-serving-long-context-headline-and-6-bit-trunk-probe-v150-strata-v0224)).
+  - Cross-slot shared-prefix caching: 33/33 native checks passed with 64/64 logit hashes matching cold reads (19–28 ms GPU copy; 7.6–7.8× faster); real two-agent serve check (one run per arm, ~20k tokens, ~18k shared, counts and times only; the "without" arm was the earlier attempt before `STRATA_INKLING_SHARED_PREFIX=1` was placed on `strata serve`) cut the second agent's first token from 45.8 s to 26.1 s (both done by 27.1 s vs 46.6 s).
+  - Long-context native headline (20k / 40k, 1 request, official stock SQ-20 vs internal development build + `T8-U6`—**engine + pack, synthetic prompts**—10 pairs, conservatively flagged noisy for external network traffic): decode **+61.8 ± 1.0 %** / **+63.7 ± 1.3 %**, prefill **+22.5 ± 2.4 %** / **+21.5 ± 0.8 %** ([details](../../docs/results.md#multi-request-serving-long-context-headline-and-6-bit-trunk-probe-v150-strata-v0224)).
 - **v1.4.0 sampled parity checks (2026-12-05, M3 Max 64 GB, FP16 K/V, DSpark off, greedy; fixed samples, not a proof):**
   - `--spec-check 32` on 300-token, 254-token (crossing position 256), and 3,072-token prompts on both SQ-20 and T8-U6 (hook-free publication build): switch ON returned `identical` in all 6 cases (M2/M3/M4/M8); switch OFF matched the 41-patch control's fingerprints and all four window lines in all 6 cases.
   - Bytewise slot parity (via a separate build of tree `d2561d3a42…` plus the test harness in `ink_main.cpp`): 7/7 multi-slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4`, `low4`, `mixed`—a 1,200-token prompt read in chunks of 511 beside a decoder, compared with reading it alone in the same chunk sizes) identical on both SQ-20 and T8-U6.
@@ -134,6 +134,8 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 - Live DSpark drafting is not made batch-invariant on this Mac (by reading the code, verify trees use their own attention kernel; with the switch on, measured 7/20 exact in tree mode and 13/20 in block mode on stock + `#7639` + `U1` + `U2`) and remains off.
 - Live multi-slot prompt prefill on long prompts: in one secondhand measurement on my local agent setup (an earlier build), two simultaneous 20k-token prompts took 119 s in total vs ~25–40 s for each alone, probably because Strata's multi-request prompt path is slower and does not share prefixes across slots (cause not directly measured).
 - Speed and quality on `Inkling-2-Mini-SQv2-20.strata`: the gate ran on it, the timing and the quality check used the older SQ-20 file. A pack built by tools/strata-t8-pack from the SQv2-20 file was not run on this series.
+- **Pinned checkpoint memory & uncovered multi-agent shapes:** shared-prefix checkpoints add ~244 MiB per slot (computed); not tested with prompts sharing less than ~18k, a first agent read beside a decoder (unclean, never copied), images (no pins), thinking on, temperature 1.0, `SQ-20` with decode priority on, held-slot reuse under decode priority, or `parallel ≥ 3`.
+- **Releases after `v0.2.24`:** upstream Strata has moved past `v0.2.24` (to `v0.2.28`+); nothing here is ported to or tested on releases after `v0.2.24`.
 - Other Macs.
 
 ## Apply and build

@@ -392,7 +392,7 @@ Both were therefore omitted from the `v1.4.0` publication series.
 
 ### Multi-request serving, long-context headline, and 6-bit trunk probe (v1.5.0, Strata v0.2.24)
 
-All measurements below were taken on the same **M3 Max 64 GB** on Strata `v0.2.24` (`strata-inkling` `0.1.72`) with FP16 K/V and `--draft off` (2026-12-06 to 2026-12-08).
+All measurements below were taken on the same **M3 Max 64 GB** on Strata `v0.2.24` (`strata-inkling` `0.1.72`) with FP16 K/V and `--draft off` (2026-12-06 to 2026-12-08). **Which build ran:** all `v1.5.0` timings and checks below ran on internal development builds of the exact same serve and backend source (patches `0052`–`0056`) on our internal 53-patch base (which differs from the published 56-patch series only by two unpublished `Q8_ROW` kernel candidates). The published 56-patch binary (tree `6307f46b45…`) built cleanly and passed its 7 CPU tests; **[PENDING: GPU check of the published 56-patch binary before tagging]**.
 
 #### Two ~20,000-token requests through `strata serve` (`--parallel 2`)
 
@@ -408,7 +408,7 @@ Non-quiet daytime block (2026-12-06; WindowServer 21–30 % CPU, Spotlight/Biome
 | M3-off (`MIN_SLOT=512`, switch off, T8-U6) | 26.1 / 97.6 / 104.2 | 25.9 / 72.5 / 78.2 | Without `U7` (switch off), second read beside a decoder takes ~51.5 s (~2×) |
 | M3-sq (`MIN_SLOT=512`, switch on, SQ-20) | 23.6 / 66.1 / 73.0 | **24.4 / 46.2 / 51.4** | Same pattern on SQ-20 (26.2 s second read) |
 
-With `STRATA_INK_PREFILL_MIN_SLOT=512`, the first request gets its first token after ~24–25 s, but crawls at ~1.5–1.6 tok/s (one token per ~0.62 s read step) while the second prompt reads. Setting `MIN_SLOT=128` changes nothing for two slots at the default 512-row chunk because an even split already gives each slot 256 rows (`per_slot < min_slot_chunk` never fires).
+With `STRATA_INK_PREFILL_MIN_SLOT=512`, run 2 finished in **46.2–52.0 s** (while run 1 took **64.5–73.9 s** because Strata Control's solo-promotion re-read bug `#8524` struck on the fresh server). Even on run 2, the first request gets its first token after ~24–25 s, then crawls at ~1.5–1.6 tok/s (one token per ~0.62 s read step) while the second prompt reads. By reading `ink_serve.h` (not run here; matches `althere-am`'s measurement on `#7584`), setting `MIN_SLOT=128` changes nothing for two slots at the default 512-row chunk because an even split already gives each slot 256 rows (`per_slot < min_slot_chunk` never fires).
 
 #### Prefill cap sweep (negative result, 2026-12-06)
 
@@ -421,11 +421,11 @@ Two ~20k prompts sent together on `T8-U6`, switch on, `MIN_SLOT=512`, 384-token 
 | 128 | 103.9 / 77.2 | 107.0 / 80.2 | 3.66 tok/s (0.273 s/tok) | 42.7 |
 | 64 | 117.0 / 90.4 | 123.3 / 96.4 | 5.00 tok/s (0.200 s/tok) | 62.8 |
 
-Every smaller cap made both completions slower. Fitting the four run-2 points gives `T(C) ≈ 0.158 s + 0.94 ms × C` (~110–140 ms fixed weight-pass cost per prompt call after subtracting ~16 ms decode), so shrinking prompt chunks pays that fixed cost far more often.
+Every smaller cap made both completions slower. Fitting the four single run-2 points gives `T(C) ≈ 0.158 s + 0.94 ms × C` (residuals −40 to +18 ms; a fitted fixed cost of about 110–140 ms per prompt call after subtracting ~16 ms decode, probably the pass over the weights), so shrinking prompt chunks pays that fixed cost far more often.
 
 #### Decode priority with a token cap (quiet interleaved comparison, 2026-12-07)
 
-Instead of shrinking prompt chunks, `STRATA_INK_DECODE_PRIORITY=k` runs up to `k` fast decode-only steps per full 511-row read chunk, and `STRATA_INK_DECODE_PRIORITY_MAX=M` caps how many overlap tokens each decoder gets priority for so long replies cannot starve a waiting prompt (`STRATA_INK_PREFILL_CAP` must stay unset). Quiet block (Spotlight and photo daemons paused, AC power, 18 pairs across 6 alternating server starts in ABCCBA order, two ~20k prompts sent together, `T8-U6`, switch on, `MIN_SLOT=512`, `parallel: 2`, thinking off, greedy; mean of 2 runs, seconds from send, as *first completion / second first token / last completion*):
+Instead of shrinking prompt chunks, `STRATA_INK_DECODE_PRIORITY=k` runs up to `k` fast decode-only steps per full 511-row read chunk, and `STRATA_INK_DECODE_PRIORITY_MAX=M` caps how many overlap tokens each decoder gets priority for so long replies cannot starve a waiting prompt (`STRATA_INK_PREFILL_CAP` must stay unset). Quiet block (Spotlight and photo daemons paused, AC power, 18 pairs across 6 alternating server starts in ABCCBA order, gated with a long held-slot warm-up and contamination check to exclude Control's `#8524` promotion re-read, two ~20k prompts sent together, `T8-U6`, switch on, `MIN_SLOT=512`, `parallel: 2`, thinking off, greedy; mean of 2 runs, seconds from send, as *first completion / second first token / last completion*):
 
 | Answer length | `k = 0` (s) | `k = 36` uncapped (s) | `k = 36, M = 512` (s) | `k = 36, M = 512` vs `k = 0` |
 |---:|---|---|---|---|
@@ -433,11 +433,11 @@ Instead of shrinking prompt chunks, `STRATA_INK_DECODE_PRIORITY=k` runs up to `k
 | 384 tokens | 62.0 / 50.1 / 62.8 | 39.9 / 59.0 / 66.3 | **38.3 / 56.8 / 63.7** | First **−23.7 s**; second first token +6.7 s; last +0.9 s |
 | 1,500 tokens | 93.3 / 48.4 / 94.0 | 80.3 / 79.7 / 107.7 | **91.7 / 59.9 / 101.4** | First −1.6 s; second first token +11.5 s (vs +31.3 s uncapped); last +7.4 s (vs +13.7 s) |
 
-*Note:* the `k = 0`, 1,500-token second run decoded 10.6 s slower than its first run (unexplained in snapshots), giving roughly ±5 s noise on the 1,500-token row. **Answer check (5 admission-sequenced pairs of 3k–6k prompts, greedy, 128 tokens):** `k = 36` matched `k = 0` on **10/10** answers, `k = 36` with `M = 8` (exercising the cap) matched `k = 0` on **10/10** answers, and `k = 0` matched the previous release binary byte for byte on **20/20** answers (10 solo, 10 paired). First-read answers matched solo 5/5; second-read answers differed from solo at both `k = 0` and `k = 36` (the known 511-row chunk rounding difference beside a decoder).
+*Note:* the `k = 0`, 1,500-token second run decoded 10.6 s slower than its first run (unexplained in snapshots), giving roughly ±5 s noise on the 1,500-token row. **Answer check (5 admission-sequenced pairs of 3k–6k prompts, greedy, 128 tokens):** `k = 36` matched `k = 0` on **10/10** answers, `k = 36` with `M = 8` (exercising the cap) matched `k = 0` on **10/10** answers, and `k = 0` matched our prior internal parity binary byte for byte on **20/20** answers (10 solo, 10 paired). First-read answers matched solo 5/5; second-read answers differed from solo at both `k = 0` and `k = 36` (the known 511-row chunk rounding difference beside a decoder).
 
 #### Short-read priority for tool follow-ups (2026-12-08)
 
-`STRATA_INK_SHORT_READ=512` lets a short follow-up prompt (≤ 512 uncached tokens) read ahead of a waiting long prompt. ABBA over 4 fresh server starts (`k = 36`, `M = 512`, `MIN_SLOT=512`, `T8-U6`, switch on, `parallel: 2`, greedy; agent A sends a 68-token follow-up on 20,105 reused tokens while agent B reads a ~20k prompt):
+`STRATA_INK_SHORT_READ=512` lets a short follow-up prompt (≤ 512 uncached tokens) read ahead of a waiting long prompt. ABBA over 4 fresh server starts (gated to exclude Control's `#8524` promotion re-read; `k = 36`, `M = 512`, `MIN_SLOT=512`, `T8-U6`, switch on, `parallel: 2`, greedy; agent A sends a 68-token follow-up on 20,105 reused tokens while agent B reads a ~20k prompt):
 
 | Run | Follow-up wait to first token (s) | Follow-up done (s) | B's first token (s) | B done (s) |
 |---|---:|---:|---:|---:|
@@ -449,21 +449,21 @@ Follow-up answers matched across `S = 0` and `S = 512` and matched solo replays 
 #### Cross-slot shared-prefix caching on Metal (2026-12-08)
 
 - **Native exactness check (`--parallel 2`, `--draft off`, switch on, `MIN_SLOT=512`, logit hashes enabled):** **33/33** checks passed; every logit hash row matched a cold read **64/64** across admission copy (17,920 tokens copied in 27.9 ms), late copy at first read step (19.4 ms), slot reuse (pin preserved), and unclean-source rejection (a prompt read beside a decoder in 511-row chunks is never copied as a shared source). Copy + tail read took **2.86 s** (admission copy) and **2.97 s** (late copy) vs **22.4 s** cold (**7.6–7.8× faster**).
-- **Real two-agent prompt check through `strata serve` (counts and timings only; ~20k tokens per request, ~18k shared; privacy scan verified zero prompt text retained):** two requests arrived 0.06 s apart. Setting `STRATA_INKLING_SHARED_PREFIX=1` in the JSON config's `"env"` block did nothing because Control reads it from its own environment (`os.environ`), not from the engine child environment; passing `STRATA_INKLING_SHARED_PREFIX=1` to the `strata serve` process itself produced 1 clean late GPU copy (17,920 tokens in 29.9 ms):
+- **Real two-agent prompt check through `strata serve` (one run per arm, counts and timings only—no answer text was compared with cold in this run; exactness rests on the native 64/64 hash check above; ~20k tokens per request, ~18k shared; gated to exclude `#8524`):** two requests were sent together. Setting `STRATA_INKLING_SHARED_PREFIX=1` in the JSON config's `"env"` block did nothing because Control reads it from its own environment (`os.environ`), not from the engine child environment; that earlier failed attempt serves as the "without" arm below (not a separately planned control). Passing `STRATA_INKLING_SHARED_PREFIX=1` to the `strata serve` process itself produced 1 clean late GPU copy (~18k shared tokens in 29.9 ms):
 
-| Metric | Without `STRATA_INKLING_SHARED_PREFIX=1` on `strata serve` | With `STRATA_INKLING_SHARED_PREFIX=1` on `strata serve` |
+| Metric (one run per arm) | Earlier attempt (`SHARED_PREFIX` not on `strata serve`) | With `STRATA_INKLING_SHARED_PREFIX=1` on `strata serve` |
 |---|---:|---:|
-| First agent (root): first token | 22.6 s | 22.8 s |
-| Second agent (subagent): first token | 45.8 s | **26.1 s** |
-| Cross-slot copy | none | 1 clean copy, 17,920 tokens, 29.9 ms |
-| First agent's 83-token follow-up wait | 1.3 s | 2.0 s *(see caveat below)* |
+| First agent: first token | 22.6 s | 22.8 s |
+| Second agent: first token | 45.8 s | **26.1 s** |
+| Cross-slot copy | none | 1 clean copy, ~18k shared tokens, 29.9 ms |
+| First agent's short follow-up wait | 1.3 s | 2.0 s *(see caveat below)* |
 | Second agent done | 46.6 s | **27.1 s** |
 
 *(Caveat on the 2.0 s follow-up wait: the follow-up arrived while the second agent had ≤ 512 tokens left, so both readers were short—no short/long contest—and then decode priority ran its bounded steps before the lone short read.)*
 
 #### Long-context headline at 20k and 40k tokens (native bench, 2026-12-07)
 
-Official installed Strata `v0.2.24` (`0.1.72`) with `SQ-20` vs our tuned build (`STRATA_INK_M_INVARIANT=1`, decode priority unset) with `SQ-20-T8-U6` (**changes both engine and pack**; 1 request, synthetic native `--bench`, 10 alternating pairs after a 665 s / 3-pair soak, AC power, Spotlight and photo daemons paused). **Whole run conservatively flagged noisy** because external network counters rose 11.7–58.2 MB during every counted pair (per-case checks do not clear the run-level flag; treat every row as a measured estimate). No case was unsteady (ratio half-shifts ≤ 1.3 %).
+Official installed Strata `v0.2.24` (`0.1.72`) with `SQ-20` vs our internal development build of these kernels (`STRATA_INK_M_INVARIANT=1`, decode priority unset) with `SQ-20-T8-U6` (**engine + pack, synthetic prompts**; 1 request, native `--bench`, 10 alternating pairs after a 665 s / 3-pair soak, AC power, Spotlight and photo daemons paused). **Whole run conservatively flagged noisy** because external network counters rose 11.7–58.2 MB during every counted pair (per-case checks do not clear the run-level flag; treat every row as a measured estimate). No case was unsteady (ratio half-shifts ≤ 1.3 %).
 
 | Case (1 request, synthetic native bench) | Stock `0.1.72` SQ-20 | Tuned T8-U6 (`M_INVARIANT=1`) | Paired gain ± SE | CV stock / tuned |
 |---|---:|---:|---:|---:|
@@ -474,10 +474,10 @@ Official installed Strata `v0.2.24` (`0.1.72`) with `SQ-20` vs our tuned build (
 
 #### 6-bit attention trunk probe (`SQ-20-T6xWo-U6`, negative result, 2026-12-06)
 
-We tested encoding all 120 non-`Wo` attention matrices in `S6_K` while keeping all 24 `wo_ud` in `Q8_ROW` (preserving fused Q8 `Wo`) and the `S6_K` unembed unchanged (~216.5 MB/token saved vs `T8-U6`), built from pinned `SQ-20`. Pre-set promotion rule: run quality checks only if **both** short and 10k decode gain **≥ +3.00 %** and **> 3 SE**. Measured on the same parity engine (`STRATA_INK_M_INVARIANT=0`, `--draft off`, FP16 K/V, 10 alternating pairs after 7 soak pairs; **daytime non-quiet block** with external network traffic in every pair and one Time Machine `backupd` busy sample in pair 4):
+We tested encoding all 120 non-`Wo` attention matrices in `S6_K` while keeping all 24 `wo_ud` in `Q8_ROW` (preserving fused Q8 `Wo`) and the `S6_K` unembed unchanged (~216.5 MB/token saved vs `T8-U6`), built from pinned `SQ-20`. Pre-set promotion rule: run quality checks only if **both** short and 10k decode gain **≥ +3.00 %** and **> 3 SE**. Measured on our internal development parity engine (`STRATA_INK_M_INVARIANT=0`, `--draft off`, FP16 K/V, 10 alternating pairs after 7 soak pairs; **daytime non-quiet block** with external network traffic in 9 of 10 counted pairs and one Time Machine `backupd` busy sample in pair 4):
 - Short decode (128 tok): 73.66 → 75.52 tok/s (**+2.53 ± 0.06 %**)
 - 10k decode: 67.38 → 68.84 tok/s (**+2.17 ± 0.09 %**)
-- 10k prefill: +13.0 ± 17.4 % (noisy)
+- 10k prefill: means 789.4 → 791.4 tok/s (noisy, per-pair ratio scatter +13.0 ± 17.4 %)
 
 **Verdict: STOP.** Even at `gain + 3 SE`, neither decode case cleared the +3.00 % floor, so we ran no quality phase and did not ship a 6-bit trunk pack.
 
@@ -506,5 +506,5 @@ The `oQ4e` column was measured in a later session the same day, alternating with
 - **Local-attention ring overwrite (patch 39): fixed upstream in Strata `v0.2.24`.** Upstream issue [`#7024`](https://github.com/Niko1221/Strata/issues/7024) was closed and fix PR [`#7098`](https://github.com/Niko1221/Strata/pull/7098) by Grasseed was merged on 2026-12-02, and `v0.2.24` was released with it the same day. Our validation (2026-11-27) covered the engine part of the PR's original revision `b2496f1d3`, applied to the `v0.2.21` sources, and is in [this comment](https://github.com/Niko1221/Strata/pull/7098#issuecomment-7231012594), which also suggested hoisting the ring index out of the attention loops. Grasseed added that in a follow-up commit (`727394894`) and later extended the fix to the ring sites that were new in `v0.2.23`; all of it is in the merged PR. We did not test the PR's later revisions on their own. What we have for the merged code is our gate on `v0.2.24`: with stock `v0.2.24` as the reference, our series leaves prefill byte-identical. Our `v0.2.24` series therefore drops the fix (see the section on that series above).
 - **Batch-invariant Metal parity (PR `#7639`):** we posted two comments on HundredBillion's [PR #7639](https://github.com/Niko1221/Strata/pull/7639): our M3 Max validation with `U1`+`U2` for `Q8_ROW` trunks and `S6_K` output heads ([comment 1](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7392555341), building on [Starwaves1's analysis](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7369630728)), and our register-blocked `R4` replacement showing +8.9 % / +13.4 % / +7.7 % multi-row aggregate decode on stock + `#7639` (native synthetic bench, conservatively flagged noisy for network traffic in 4 of 5 pairs; [comment 2](https://github.com/Niko1221/Strata/pull/7639#issuecomment-7430828472)).
 - **Kernel-tuning findings:** shared upstream as [issue #7528](https://github.com/Niko1221/Strata/issues/7528) (six standalone kernel ideas + 8-bit trunk results, inviting maintainer scope feedback before opening focused PRs).
-- **Solo-promotion prompt re-read bug:** reported as [issue #8524](https://github.com/Niko1221/Strata/issues/8524) (reproduced twice on unmodified stock Strata `v0.2.24` / `0.1.72` with `STRATA_BATCH_TRACE=1`: when a second request arrives while a solo request is reading a 20,045-token prompt, Control promotes the first request into an empty slot with `0` tokens reused and re-reads the entire prompt).
-- **Multi-request prefill scheduling on Metal (`#7584`):** posted [this comment](https://github.com/Niko1221/Strata/issues/7584#issuecomment-7467435681) on `althere-am`'s [issue #7584](https://github.com/Niko1221/Strata/issues/7584), explaining why `STRATA_INK_PREFILL_MIN_SLOT=128` changes nothing for two prompts at the default 512-row chunk while `512` serialises reads one per step (and why a first-read decoder still crawls without decode priority).
+- **Solo-promotion prompt re-read bug:** reported as [issue #8524](https://github.com/Niko1221/Strata/issues/8524) (reproduced twice on unmodified stock Strata `v0.2.24` / `0.1.72` with `STRATA_BATCH_TRACE=1`, finishing at 138 and 149 s: when a second request arrives while a solo request is reading a 20,045-token prompt, Control promotes the first request into an empty slot with `0` tokens reused and re-reads the entire prompt).
+- **Multi-request prefill scheduling on Metal (`#7584`):** posted [this comment](https://github.com/Niko1221/Strata/issues/7584#issuecomment-7467435681) on `althere-am`'s [issue #7584](https://github.com/Niko1221/Strata/issues/7584), who reported the problem and asked for these remedies first; our comment explains by reading `ink_serve.h` why `STRATA_INK_PREFILL_MIN_SLOT=128` changes nothing for two prompts at the default 512-row chunk while `512` serialises reads one per step (and shares our M3 Max measurements of why a first-read decoder still crawls without decode priority).
