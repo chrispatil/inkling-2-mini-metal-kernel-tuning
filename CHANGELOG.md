@@ -2,6 +2,35 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
+## v1.5.0+strata-0.2.24 (2026-12-08)
+
+**New: opt-in multi-request serving scheduling and cross-slot shared-prefix caching for Strata `v0.2.24`, plus 20k/40k long-context timings and our 6-bit trunk negative result.** All new engine features are off by default; `patches/strata-0.2.21/` is unchanged.
+
+Added:
+
+- **5 new patches (`0052`–`0056`) in [patches/strata-0.2.24/](patches/strata-0.2.24/README.md)** (56 patches total, base `v0.2.24`, engine `0.1.72`, reproducible tree `6307f46b45…`; patches `0001`–`0051` were re-exported so all headers read `[PATCH nn/56]` uniformly and differ from `v1.4.0` only in that single header line):
+  - patch 52: opt-in `STRATA_INK_DECODE_PRIORITY=k` and `STRATA_INK_DECODE_PRIORITY_MAX=M` — interleaves up to `k` decode-only steps per full prompt read chunk, capped at `M` overlap tokens per decoder (`STRATA_INK_PREFILL_CAP` must stay unset);
+  - patch 53: opt-in `STRATA_INK_SHORT_READ=S` — lets a short unread prompt tail (≤ `S` tokens after reuse) read ahead of a waiting long prompt (at most 4 consecutive short reads before servicing the long reader);
+  - patches 54–55: Metal pinned prompt checkpoints and cross-slot GPU K/V + recurrent-state copying for clean, aligned shared prefixes (enabled by setting `STRATA_INKLING_SHARED_PREFIX=1` in `strata serve`'s own process environment, not in the JSON config's `"env"` block);
+  - patch 56: opt-in `STRATA_INK_LOGIT_HASH=1` stderr logit-hash diagnostic for native checkpoint parity tests (off by default).
+- **Multi-request serving results (`strata serve`, `--parallel 2`, ~20k prompts, `T8-U6`, switch on, greedy, thinking off; details in [docs/results.md](docs/results.md#multi-request-serving-long-context-headline-and-6-bit-trunk-probe-v150-strata-v0224)):**
+  - `STRATA_INK_PREFILL_MIN_SLOT=512` (upstream knob; `128` changes nothing for two prompts at the default 512-row chunk) cut two simultaneous 20k prompts with short answers from 109–122 s to 46–52 s (with `STRATA_INK_M_INVARIANT=1`; 72–78 s without it).
+  - Negative result: upstream `STRATA_INK_PREFILL_CAP` (`256`/`128`/`64`) made every completion slower on M3 Max (384-token first completion 58.5 → 72.4 / 77.2 / 90.4 s) because each prompt call carries a ~110–140 ms fixed weight-pass cost.
+  - Quiet interleaved decode priority (`k = 36`, `M = 512`, 18 pairs): cut first completion from 50.6 → 29.1 s (128 tokens) and 62.0 → 38.3 s (384 tokens) for +0.9 to +2.6 s on last completion, while bounding 1,500-token delay (+11.5 s vs +31.3 s uncapped); 10/10 answers matched `k = 0` (and 10/10 with `M = 8`).
+  - Short-read priority (`STRATA_INK_SHORT_READ=512`, 4-start ABBA): cut a 68-token tool follow-up's wait from 22.0–23.4 s to 0.73–0.74 s; 4/4 answers matched solo.
+  - Shared-prefix caching: 33/33 native checks passed with 64/64 logit hashes matching cold reads (19–28 ms GPU copy; 7.6–7.8× faster); real two-agent serve check (counts only: ~20k tokens, ~18k shared) cut the second agent's first token from 45.8 s to 26.1 s (both done by 27.1 s vs 46.6 s).
+- **20k and 40k long-context native headline (2026-12-07, official stock SQ-20 vs tuned `T8-U6` with switch on, 1 request, 10 pairs, whole run conservatively flagged noisy for external network traffic):** 20k decode **35.39 → 57.25 tok/s (+61.8 ± 1.0 %)**, prefill **+22.5 ± 2.4 %**; 40k decode **30.94 → 50.65 tok/s (+63.7 ± 1.3 %)**, prefill **+21.5 ± 0.8 %**.
+- **6-bit attention trunk negative result (2026-12-06):** `SQ-20-T6xWo-U6` vs `T8-U6` measured **+2.53 ± 0.06 %** short decode and **+2.17 ± 0.09 %** 10k decode (daytime non-quiet block), below our pre-set +3.00 % floor, so we stopped before quality runs and did not ship a 6-bit pack.
+- **Upstream reports:** filed [issue #8524](https://github.com/Niko1221/Strata/issues/8524) for the stock Control solo-promotion prompt re-read bug (reproduced twice on stock Strata `v0.2.24`), and posted [our comment on #7584](https://github.com/Niko1221/Strata/issues/7584#issuecomment-7467435681) (by `althere-am`) explaining `STRATA_INK_PREFILL_MIN_SLOT=512` vs `128`.
+- **[CREDITS.md](CREDITS.md):** added `althere-am` (`#7584`) and `v1.5.0` contributor roles.
+
+Caveats & not checked:
+
+- Multi-request scheduling tests used `--parallel 2`, `T8-U6`, greedy decoding, and thinking off (not tested with thinking on, temperature 1.0, `SQ-20` with decode priority on, or `parallel ≥ 3`).
+- A prompt read second beside a decoder uses 511-row chunks instead of 512 solo, so its greedy wording can differ from solo (same at `k = 0` and `k = 36`).
+- Short-read priority reorders only a short-vs-long contest (with no long reader left, decode priority still runs its bounded steps first).
+- The solo-promotion re-read bug (`#8524`) lives in Strata Control, which our engine patches do not change.
+
 ## v1.4.0+strata-0.2.24 (2026-12-05)
 
 **New: an opt-in batch-invariant parity switch (`STRATA_INK_M_INVARIANT=1`) for the Strata `v0.2.24` series.** With the switch on, in every sampled case we checked (greedy, 2–4 requests decoding together, mixed steps reading a 1,200-token prompt in chunks of 511 beside a decoder compared with reading it alone in the same chunk sizes, and 2–8 row `--spec-check` windows), each request's logits matched running it alone byte for byte. With the switch off, the build matched the 41-patch `v1.3.0` control in all six `--spec-check` cases we ran. The 39 patches for `v0.2.21` are unchanged.
