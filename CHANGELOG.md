@@ -6,7 +6,7 @@ Versions follow the scheme in the [README](README.md#versions-and-updates): the 
 
 **New: opt-in multi-request serving scheduling and cross-slot shared-prefix caching for Strata `v0.2.24`, plus 20k/40k long-context timings and our 6-bit trunk negative result.** All new engine features are off by default; `patches/strata-0.2.21/` is unchanged.
 
-*Which build was measured:* all `v1.5.0` timings and checks below ran on development builds from the same branch on our internal 53-patch base (which differs from this 56-patch series only by two unpublished `Q8_ROW` kernel candidates); the final tested build has the exact same serve and backend source as patches `0052`–`0056`. The published 56-patch binary (tree `6307f46b45…`) built cleanly and passed its 7 CPU tests; **[PENDING: GPU check of the published 56-patch binary before tagging]**.
+*Which build was measured:* all `v1.5.0` timings and checks below ran on development builds from the same branch on our internal 53-patch base (which differs from this 56-patch series only by two unpublished `Q8_ROW` kernel candidates); the final tested build has the exact same serve and backend source as patches `0052`–`0056`. The published 56-patch binary (tree `6307f46b45…`) built cleanly and passed its 7 CPU tests; on 2026-12-08 it also passed a GPU correctness-only check (under normal use, not quiet; no timing was taken on that binary): native prefix-share exactness accepted, short-read agent turn accepted, and decode-priority answers accepted (`k = 36` matched `k = 0` on 10/10, and capped matched `k = 0` on 10/10 with the cap exercised).
 
 Added:
 
