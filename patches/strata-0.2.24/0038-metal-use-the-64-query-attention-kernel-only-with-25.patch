@@ -1,7 +1,7 @@
 From 025ae1bc78033c46b39be13da71292c098d3de57 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 10:14:51 -0500
-Subject: [PATCH 38/51] metal: use the 64-query attention kernel only with 256+
+Subject: [PATCH 38/56] metal: use the 64-query attention kernel only with 256+
  threads
 
 Fall back to the 32-query kernel (and its Q padding) when the pipeline

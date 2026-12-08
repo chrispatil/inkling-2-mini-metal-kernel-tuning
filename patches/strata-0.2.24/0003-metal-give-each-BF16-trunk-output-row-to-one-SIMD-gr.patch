@@ -1,7 +1,7 @@
 From bf683030e0d8a75ba55861537d417990c24cc229 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 01:11:19 -0500
-Subject: [PATCH 03/51] metal: give each BF16 trunk output row to one SIMD
+Subject: [PATCH 03/56] metal: give each BF16 trunk output row to one SIMD
  group (M=1)
 
 One SIMD group per output row instead of four gives four times as many

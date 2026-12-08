@@ -1,7 +1,7 @@
 From bedcb2099aa4b2efc7af52dc7f6ad80d2877c2f8 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 18:12:07 -0500
-Subject: [PATCH 09/51] metal: split single-row AttnRes mix into per-pair
+Subject: [PATCH 09/56] metal: split single-row AttnRes mix into per-pair
  threadgroups
 
 One threadgroup per (state, query) for RMS and score, then one per query

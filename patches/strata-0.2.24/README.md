@@ -1,6 +1,6 @@
 # Inkling Metal kernel patches for Strata v0.2.24
 
-A series of **51 patches** to [Strata](https://github.com/Niko1221/Strata) v0.2.24 that make the Inkling 2 Mini Metal engine (`strata-inkling`, engine version 0.1.72) faster on Apple Silicon—and add an **opt-in batch-invariant parity switch** (`STRATA_INK_M_INVARIANT=1`)—with the model, the weight pack and the sampler unchanged.
+A series of **56 patches** to [Strata](https://github.com/Niko1221/Strata) v0.2.24 that make the Inkling 2 Mini Metal engine (`strata-inkling`, engine version 0.1.72) faster on Apple Silicon—and add an **opt-in batch-invariant parity switch** (`STRATA_INK_M_INVARIANT=1`) plus **opt-in multi-request serving scheduling and cross-slot shared-prefix caching**—with the model, the weight pack and the sampler unchanged.
 
 - **Patches 1–41 (kernel speed, always active):** the [39-patch series for v0.2.21](../strata-0.2.21/README.md) carried over to v0.2.24 (with patch 39 reduced because v0.2.24 merged upstream's ring fix), plus two patches kept later by the loop:
   - **Patch 40, `fable-024-q8row-wo-sconv-res`:** fused attention output projection for packs that store that matrix as `Q8_ROW` (such as the experimental pack built by [tools/strata-t8-pack](../../tools/strata-t8-pack/README.md)). No path changes on SQ-20.
@@ -12,15 +12,21 @@ A series of **51 patches** to [Strata](https://github.com/Niko1221/Strata) v0.2.
   - **Patch 49 (`T5` guard):** rejects the step if single-token decode uses the 1,024-thread wide RMSNorm (`T5`) but the row-indexed invariant pipeline cannot dispatch 1,024 threads (avoiding a silent fallback that would change the arithmetic).
   - **Patch 50 (`U7`):** isolates leading singleton decode slots from mixed prompt batches in invariant mode so a decoding request does not share a GPU call with another request's prompt rows.
   - **Patch 51 (`R4`):** register-blocks four output rows at once in the invariant `Q8_ROW` multi-row kernel (`M = 2..8`) while preserving exact `mv1` per-row lane order (reusing activation loads across four outputs).
+- **Patches 52–56 (opt-in multi-request scheduling, shared-prefix caching, and logit-hash check, new in `v1.5.0`):** all opt-in (off by default):
+  - **Patch 52:** `STRATA_INK_DECODE_PRIORITY=k` and `STRATA_INK_DECODE_PRIORITY_MAX=M` — interleaves up to `k` decode-only steps per full prompt read chunk, capped at `M` overlap tokens per decoder (`STRATA_INK_PREFILL_CAP` must stay unset).
+  - **Patch 53:** `STRATA_INK_SHORT_READ=S` — lets a waiting short follow-up prompt (≤ `S` unread tokens after prefix reuse) read ahead of a waiting long prompt (at most 4 consecutive short reads before servicing the long reader).
+  - **Patch 54:** Metal backend support for saving a separate pinned prompt checkpoint (ring + recurrent state) and copying intact global K/V rows across slots on the GPU (refuses cross-slot copy if a drafter needs extra state).
+  - **Patch 55:** serve-loop reuse of clean, aligned pinned checkpoints across slots at admission or on the first selected read (activated when `strata serve` runs with `STRATA_INKLING_SHARED_PREFIX=1` in its own environment).
+  - **Patch 56:** opt-in `STRATA_INK_LOGIT_HASH=1` diagnostic that logs full-vocabulary pre-sampling logit hashes to stderr for native checkpoint parity checks (off by default, no token-protocol change).
 
 Two later loop candidates (`fable-025` and `astra-044r`) are deliberately **not** in this series because quiet re-measures did not confirm a gain.
 
-All 51 patches carry `Written-by:` trailers; patches 1–41 are unchanged in content from `v1.3.0` (differing only in their `[PATCH nn/51]` header line) and carry `Candidate:` and `Ported-to:` trailers whose quoted gains are the original measurements on Strata v0.2.21 (each against the build before that patch, not measurements of this series).
+All 56 patches carry `Written-by:` trailers; patches 1–51 are unchanged in content from `v1.4.0` (differing only in their `[PATCH nn/56]` header line), and patches 1–41 carry `Candidate:` and `Ported-to:` trailers whose quoted gains are the original measurements on Strata v0.2.21 (each against the build before that patch, not measurements of this series).
 
 - **Base:** tag `v0.2.24` (commit `70ac2f246`).
-- **Files touched:** `engine/src/inkling2/metal/ink_metal_{codecs,ops,mpp}.metal`, `ink_metal_runner.h`, `ink_metal_common.h`, `ink_metal_backend.mm` (patches 41 and 50), and `engine/metal/src/mtl_rt.{h,mm}`. Nothing else: no weight format, sampler, tokenizer, server or app code.
-- **No test or measurement hooks** are in the series.
-- Apply the patches in order (`0001`–`0051`).
+- **Files touched:** `engine/src/inkling2/metal/ink_metal_{codecs,ops,mpp}.metal`, `ink_metal_runner.h`, `ink_metal_common.h`, `ink_metal_backend.mm` (patches 41, 50, 54), `engine/metal/src/mtl_rt.{h,mm}`, `engine/src/inkling2/ink_serve.h` (patches 52, 53, 55, 56), `ink_backend.h` (patch 54), `ink_decode_priority.h` (patches 52, 53), plus unit/parity tests (`test_decode_priority.cpp`, `ink_prefix_mock.cpp`, `test_shared_prefix_copy.py`). No weight format, sampler, tokenizer, Control server or desktop app code is modified.
+- **No benchmark timing hooks** are in the series (only the opt-in, default-off `STRATA_INK_LOGIT_HASH=1` stderr hash diagnostic in patch 56).
+- Apply the patches in order (`0001`–`0056`).
 
 ## How to turn the parity switch on
 
@@ -30,15 +36,19 @@ Set `STRATA_INK_M_INVARIANT=1` in the engine's environment—either on the comma
 STRATA_INK_M_INVARIANT=1 ./build-inkling/strata-inkling ...
 ```
 
-or inside a `strata serve` JSON config (Strata v0.2.24 Control merges `env` over the inherited environment):
+or inside a `strata serve` JSON config (Strata v0.2.24 Control merges `env` over the engine's inherited environment):
 
 ```json
 "env": {
-  "STRATA_INK_M_INVARIANT": "1"
+  "STRATA_INK_M_INVARIANT": "1",
+  "STRATA_INK_PREFILL_MIN_SLOT": "512",
+  "STRATA_INK_DECODE_PRIORITY": "36",
+  "STRATA_INK_DECODE_PRIORITY_MAX": "512",
+  "STRATA_INK_SHORT_READ": "512"
 }
 ```
 
-Leave it unset (or `0`) for the default `v1.3.0` behavior.
+To also enable cross-slot shared-prefix caching, set `STRATA_INKLING_SHARED_PREFIX=1` in **`strata serve`'s own process environment** (for example `STRATA_INKLING_SHARED_PREFIX=1 strata serve --config ...`)—putting it in the JSON config's `"env"` block does nothing, because Control reads it before starting the engine. Leave all of these unset (or `0`) for the default `v1.3.0` behavior.
 
 ## Speed
 
@@ -95,7 +105,12 @@ Patches 2, 4 and 34 needed mechanical changes only (the FP8 variant of the split
 
 ## What was checked
 
-- **The 51-patch series applies cleanly.** Applying `0001`–`0051` with `git am` onto `v0.2.24` reproduces the exact tested publication tree (`d2561d3a42…`).
+- **The 56-patch series applies cleanly.** Applying `0001`–`0056` with `git am` onto `v0.2.24` reproduces the exact publication tree (`6307f46b45…`; patches `0001`–`0051` still reproduce `d2561d3a42…` verbatim).
+- **v1.5.0 multi-request serving & shared-prefix checks (2026-12-06 to 12-08, M3 Max 64 GB, `T8-U6`, FP16 K/V, `--draft off`, `--parallel 2`, greedy, thinking off):**
+  - Decode priority (`k = 36`, `M = 512`): quiet 18-pair interleaved comparison cut 128- and 384-token first completions by 21.5 s and 23.7 s for +0.9 to +2.6 s on last completion while bounding 1,500-token delay; 10/10 answers matched `k = 0` (and 10/10 with `M = 8` exercising the cap).
+  - Short-read priority (`STRATA_INK_SHORT_READ=512`): 4-start ABBA check cut a 68-token tool follow-up's wait from 22.0–23.4 s to 0.73–0.74 s; 4/4 follow-up answers matched solo.
+  - Cross-slot shared-prefix caching: 33/33 native checks passed with 64/64 logit hashes matching cold reads (19–28 ms GPU copy; 7.6–7.8× faster); real two-agent serve check (~20k tokens, ~18k shared, `STRATA_INKLING_SHARED_PREFIX=1` on `strata serve`) cut the second agent's first token from 45.8 s to 26.1 s (both done by 27.1 s vs 46.6 s).
+  - Long-context native headline (20k / 40k, 1 request, official stock SQ-20 vs tuned `T8-U6`, 10 pairs, conservatively flagged noisy for external network traffic): decode **+61.8 ± 1.0 %** / **+63.7 ± 1.3 %**, prefill **+22.5 ± 2.4 %** / **+21.5 ± 0.8 %** ([details](../../docs/results.md#multi-request-serving-long-context-headline-and-6-bit-trunk-probe-v150-strata-v0224)).
 - **v1.4.0 sampled parity checks (2026-12-05, M3 Max 64 GB, FP16 K/V, DSpark off, greedy; fixed samples, not a proof):**
   - `--spec-check 32` on 300-token, 254-token (crossing position 256), and 3,072-token prompts on both SQ-20 and T8-U6 (hook-free publication build): switch ON returned `identical` in all 6 cases (M2/M3/M4/M8); switch OFF matched the 41-patch control's fingerprints and all four window lines in all 6 cases.
   - Bytewise slot parity (via a separate build of tree `d2561d3a42…` plus the test harness in `ink_main.cpp`): 7/7 multi-slot cases (`decode2`, `decode3`, `decode4`, `decode4rev`, `stagger4`, `low4`, `mixed`—a 1,200-token prompt read in chunks of 511 beside a decoder, compared with reading it alone in the same chunk sizes) identical on both SQ-20 and T8-U6.

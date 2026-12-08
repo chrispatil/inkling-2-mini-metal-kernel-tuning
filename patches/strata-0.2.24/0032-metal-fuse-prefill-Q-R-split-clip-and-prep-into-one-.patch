@@ -1,7 +1,7 @@
 From 62d88fdf4630ea4afb1bc709b02656b4eccd5c70 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 16:47:36 -0500
-Subject: [PATCH 32/51] metal: fuse prefill Q/R split, clip and prep into one
+Subject: [PATCH 32/56] metal: fuse prefill Q/R split, clip and prep into one
  kernel
 
 Three kernels become one for single-slot MPP prefill, removing 96

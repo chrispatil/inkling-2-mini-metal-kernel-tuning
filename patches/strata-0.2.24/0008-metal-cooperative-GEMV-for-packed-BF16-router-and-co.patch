@@ -1,7 +1,7 @@
 From bd5ba4b1b109af9562b2459de6b916e2f513965c Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 17:24:41 -0500
-Subject: [PATCH 08/51] metal: cooperative GEMV for packed BF16 router and
+Subject: [PATCH 08/56] metal: cooperative GEMV for packed BF16 router and
  controller-down
 
 128 threads share one row with four partial sums for the losslessly

@@ -1,7 +1,7 @@
 From 219df703c4b08916e98012c96b7a2a799729ff17 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 01:46:20 -0500
-Subject: [PATCH 17/51] metal: run single-row RMSNorm on 1024 threads
+Subject: [PATCH 17/56] metal: run single-row RMSNorm on 1024 threads
 
 Each thread owns at most 3 of the 2304 elements instead of 9, so both
 loops are a third as long. The FP32 sum order changes.

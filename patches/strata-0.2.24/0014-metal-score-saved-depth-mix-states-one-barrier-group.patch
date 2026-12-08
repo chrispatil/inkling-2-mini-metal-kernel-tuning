@@ -1,7 +1,7 @@
 From 28c49113674e2a98b88bea1c6936a0df118354d5 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 01:02:28 -0500
-Subject: [PATCH 14/51] metal: score saved depth-mix states one barrier group
+Subject: [PATCH 14/56] metal: score saved depth-mix states one barrier group
  earlier
 
 Scores of saved states join the previous barrier group; the apply kernel

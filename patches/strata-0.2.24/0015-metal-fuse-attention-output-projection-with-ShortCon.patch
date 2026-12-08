@@ -1,7 +1,7 @@
 From 25e03c15044516edc89ab96cabc98dc56934951a Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 01:17:10 -0500
-Subject: [PATCH 15/51] metal: fuse attention output projection with ShortConv
+Subject: [PATCH 15/56] metal: fuse attention output projection with ShortConv
  and residual
 
 The BF16 output projection also applies that channel's ShortConv tap,

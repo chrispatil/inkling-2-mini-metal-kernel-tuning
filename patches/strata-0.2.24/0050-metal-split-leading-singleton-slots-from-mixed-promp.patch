@@ -1,7 +1,7 @@
 From 82de52db0e79b590061d674f24e3ed873b583b1e Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:45 -0800
-Subject: [PATCH 50/51] metal: split leading singleton slots from mixed prompt
+Subject: [PATCH 50/56] metal: split leading singleton slots from mixed prompt
  batches
 
 In invariant mode, process leading single-row slots separately from a

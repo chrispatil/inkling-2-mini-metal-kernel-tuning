@@ -1,7 +1,7 @@
 From c8ad0ba0f16be5fc56cf8fa9f1620bd0037996ac Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 48/51] metal: fuse controller normalization and down
+Subject: [PATCH 48/56] metal: fuse controller normalization and down
  projection per row
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

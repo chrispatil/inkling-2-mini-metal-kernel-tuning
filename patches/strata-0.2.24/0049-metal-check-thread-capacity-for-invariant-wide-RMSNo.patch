@@ -1,7 +1,7 @@
 From 58c17a2b79c1b1b9b3b2d07bd7796079a066fefc Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 49/51] metal: check thread capacity for invariant wide RMSNorm
+Subject: [PATCH 49/56] metal: check thread capacity for invariant wide RMSNorm
 
 Reject the step if single-token decode selects the wide reduction but
 the row-indexed pipeline cannot dispatch 1,024 threads. Falling back to

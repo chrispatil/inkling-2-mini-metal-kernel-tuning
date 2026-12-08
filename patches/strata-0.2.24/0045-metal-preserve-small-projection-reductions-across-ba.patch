@@ -1,7 +1,7 @@
 From ee609f02773af0862a87cc22f65386d3af7372d7 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 45/51] metal: preserve small projection reductions across
+Subject: [PATCH 45/56] metal: preserve small projection reductions across
  batch rows
 
 Dispatch one 128-thread group per matrix row and input row for eligible

@@ -1,7 +1,7 @@
 From 485c3b58f94a944b90f556d984baf6caf1ec9766 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Tue, 1 Dec 2026 22:06:46 -0800
-Subject: [PATCH 40/51] metal: fuse the Q8_ROW output projection with ShortConv
+Subject: [PATCH 40/56] metal: fuse the Q8_ROW output projection with ShortConv
  and residual
 
 Packs that store wo_ud as Q8_ROW (our 8-bit trunk pack) do not take the

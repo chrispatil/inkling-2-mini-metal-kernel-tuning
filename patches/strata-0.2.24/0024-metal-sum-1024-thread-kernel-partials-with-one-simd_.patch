@@ -1,7 +1,7 @@
 From 7f850bcca19bb604ae9f6f3d8ac4bd6fb6853daf Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 07:21:30 -0500
-Subject: [PATCH 24/51] metal: sum 1024-thread kernel partials with one
+Subject: [PATCH 24/56] metal: sum 1024-thread kernel partials with one
  simd_sum
 
 In RMSNorm and depth-mix apply, the 32 SIMD-group partials are reduced

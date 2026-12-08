@@ -1,7 +1,7 @@
 From 4141e56153899183701449f386e556aedd2449a9 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 18:42:48 -0500
-Subject: [PATCH 10/51] metal: merge 16 attention partitions with SIMD shuffles
+Subject: [PATCH 10/56] metal: merge 16 attention partitions with SIMD shuffles
 
 In the 16-way reducer, lanes load distinct partition statistics and
 compute weights in parallel; the denominator uses simd_sum. Numerator

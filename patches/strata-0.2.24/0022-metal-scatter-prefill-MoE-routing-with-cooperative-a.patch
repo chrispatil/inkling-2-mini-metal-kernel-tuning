@@ -1,7 +1,7 @@
 From 103244d21aa500de110d5d41eb49c1dc085702d1 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 06:23:20 -0500
-Subject: [PATCH 22/51] metal: scatter prefill MoE routing with cooperative
+Subject: [PATCH 22/56] metal: scatter prefill MoE routing with cooperative
  atomics
 
 One cooperative pass replaces a serial 128 x P scan per thread, and only

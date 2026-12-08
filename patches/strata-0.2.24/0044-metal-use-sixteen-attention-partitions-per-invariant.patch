@@ -1,7 +1,7 @@
 From f6328b6f1fa1e0f71bf406a2a412141910d0191a Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 44/51] metal: use sixteen attention partitions per invariant
+Subject: [PATCH 44/56] metal: use sixteen attention partitions per invariant
  decode row
 
 Pass the partition count from the host to the split-K producer. Give

@@ -1,7 +1,7 @@
 From 856838682f01abc17a97e7611742d5d4304e83ed Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 42/51] metal: use single-row BF16 accumulation in invariant
+Subject: [PATCH 42/56] metal: use single-row BF16 accumulation in invariant
  windows
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8

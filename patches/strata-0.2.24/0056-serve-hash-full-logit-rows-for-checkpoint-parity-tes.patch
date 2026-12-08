@@ -1,0 +1,49 @@
+From 69acaae9676343b01f8f6a8cfc9844b8134154fb Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 56/56] serve: hash full logit rows for checkpoint parity tests
+
+When tracing is enabled, hash the raw full-vocabulary row before
+sampling. Report slot and position on stderr so cold, restored and
+copied runs can be compared without changing the token protocol.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_serve.h | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index 250399d83..e3a523b10 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -549,7 +549,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+     // 2.75 / 1.63 / 1.05 / 0.88 s), so it is opt-in; answers are identical for every value.
+     int prefill_cap = 0;
+     // STRATA_INK_NO_CAND=1: always copy the full logit rows to the host (the old way) instead of the backend's candidate rows.
+-    bool cand_ok = !(std::getenv("STRATA_INK_NO_CAND") && std::getenv("STRATA_INK_NO_CAND")[0] == '1');
++    // Hash the raw full row before sampling can apply penalties in place.
++    const char* hash_env = std::getenv("STRATA_INK_LOGIT_HASH");
++    const bool hash_logits = hash_env && std::string(hash_env) == "1";
++    bool cand_ok = !hash_logits && !(std::getenv("STRATA_INK_NO_CAND") && std::getenv("STRATA_INK_NO_CAND")[0] == '1');
+     if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) prefill_cap = std::max(0, std::atoi(e));
+     else prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
+     const char* priority_env = std::getenv("STRATA_INK_DECODE_PRIORITY");
+@@ -1540,6 +1543,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                 continue;
+             }
+             const bool just_finished_prefill = (prefill_fed[s] > 0);
++            if (hash_logits) {
++                uint64_t hash = UINT64_C(14695981039346656037);
++                const auto* bytes = reinterpret_cast<const unsigned char*>(lg);
++                for (size_t j = 0; j < size_t(V) * sizeof(*lg); ++j)
++                    hash = (hash ^ bytes[j]) * UINT64_C(1099511628211);
++                const int pos = just_finished_prefill ? rq.prompt_len - 1 : rq.cur_pos;
++                std::fprintf(stderr, "[ink-serve] logit slot=%d pos=%d hash=%016llx\n", s, pos, static_cast<unsigned long long>(hash));
++            }
+             if (!just_finished_prefill) {
+                 rq.cached_prefix.push_back(rq.next_tok);
+                 ++rq.cur_pos;

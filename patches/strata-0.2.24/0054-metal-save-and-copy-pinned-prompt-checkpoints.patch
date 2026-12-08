@@ -1,0 +1,167 @@
+From 772b14910afd4ae825f6e1463fb2c96baa2c6f51 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 54/56] metal: save and copy pinned prompt checkpoints
+
+Keep a separate pinned snapshot of the ring and recurrent state. Copy
+intact global KV rows from the source slot. Refuse cross-slot copies
+when a drafter needs additional state.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_backend.h             |  8 ++
+ .../src/inkling2/metal/ink_metal_backend.mm   | 84 +++++++++++++++----
+ 2 files changed, 76 insertions(+), 16 deletions(-)
+
+diff --git a/engine/src/inkling2/ink_backend.h b/engine/src/inkling2/ink_backend.h
+index 50ad4b5b0..9f9ea1f30 100644
+--- a/engine/src/inkling2/ink_backend.h
++++ b/engine/src/inkling2/ink_backend.h
+@@ -130,6 +130,14 @@ public:
+         (void)slot; (void)seq_len;
+         return false;
+     }
++    // Cross-slot copy of the shared-prefix state: makes slot `dst` hold what a cold read of the first `n` tokens leaves, taken from slot `src`'s shared checkpoint of exactly `n`
++    // tokens (global K/V rows [0, n) from src's live buffers; SWA rings and ShortConv from src's snapshot). On success the copy is also dst's own shared checkpoint and dst's
++    // prompt-end checkpoint is dropped. False, with dst untouched, when src == dst, a slot or `n` is out of range, src has no shared checkpoint of `n`, or the drafter keeps
++    // per-slot state. The caller guarantees src's global K/V prefix is intact and that no step is running.
++    virtual bool copy_shared_prefix(int src, int dst, int n) {
++        (void)src; (void)dst; (void)n;
++        return false;
++    }
+ 
+     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
+     virtual bool dspark_ready() const { return false; }
+diff --git a/engine/src/inkling2/metal/ink_metal_backend.mm b/engine/src/inkling2/metal/ink_metal_backend.mm
+index 64f8bf026..139bafef6 100644
+--- a/engine/src/inkling2/metal/ink_metal_backend.mm
++++ b/engine/src/inkling2/metal/ink_metal_backend.mm
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
++#include <new>
+ #include <numeric>
+ #include <string>
+ #include <vector>
+@@ -270,6 +271,7 @@ bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err)
+         snaps_.resize((size_t)par);
+         frnn_snaps_.resize((size_t)par);
+         ckpts_.assign((size_t)par, PromptCkpt{});
++        shared_ckpts_.assign((size_t)par, PromptCkpt{});
+         slot_used_.assign((size_t)par, 0);
+         slot_beam_depth_.assign((size_t)par, runner_.is_apple10 ? 5 : 4);
+         slot_ema_gain_.assign((size_t)par, 1.15);
+@@ -359,12 +361,73 @@ void rollback_slot(int slot, int keep_len) override {
+         }
+     }
+ 
++    struct PromptCkpt {
++        bool valid = false;
++        int seq_len = 0;
++        ink_metal::InkMetalRunner::SlotSconvSnap sconv;
++        ink_metal::InkMetalDFlash2::RingSnap df2_ring;
++        std::vector<float> frnn;
++        std::vector<std::vector<uint8_t>> swa_k, swa_v;
++        std::vector<uint16_t> dsp_k[3], dsp_v[3];
++    };
++
+     bool save_prompt_checkpoint(int slot, int seq_len) override {
+-        if (slot < 0 || slot >= (int)ckpts_.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
++        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
++        return save_ckpt(ckpts_[slot], slot, seq_len);
++    }
++
++    bool restore_prompt_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
++        return restore_ckpt(ckpts_[slot], slot, seq_len);
++    }
++
++    // The shared-prefix checkpoint is a second PromptCkpt per slot with the prompt checkpoint's contents and rules; the two never overwrite each other.
++    bool supports_shared_checkpoint() const override { return true; }
++
++    bool save_shared_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)shared_ckpts_.size()) return false;
++        return save_ckpt(shared_ckpts_[slot], slot, seq_len);
++    }
++
++    bool restore_shared_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)shared_ckpts_.size()) return false;
++        return restore_ckpt(shared_ckpts_[slot], slot, seq_len);
++    }
++
++    // Everything is checked before the first write, so a false leaves dst as it was (only an out-of-memory while copying the snapshot also drops dst's own shared checkpoint).
++    // The source's global K/V rows [0, n) are read live (append-only, the caller keeps them intact); its rings and ShortConv come from its shared checkpoint, taken when its read passed n. A drafter keeps per-slot state this does not carry (DSpark's global
++    // layer, DFlash 2's offset), so it is refused.
++    bool copy_shared_prefix(int src, int dst, int n) override {
++        const int P = (int)shared_ckpts_.size();
++        if (src == dst || src < 0 || dst < 0 || src >= P || dst >= P) return false;
++        if (!slot_used_[src] || !slot_used_[dst]) return false;
++        if (runner_.use_dspark || runner_.use_dflash2) return false;
++        if (n <= 0 || n > runner_.max_ctx) return false;
++        const PromptCkpt& sk = shared_ckpts_[src];
++        if (!sk.valid || sk.seq_len != n) return false;
++        // The copy of the snapshot is the only step that can fail (memory) and it comes first; dst's own live K/V and ShortConv are not touched until it is in place.
++        PromptCkpt& dk = shared_ckpts_[dst];
++        try { dk = sk; } catch (const std::bad_alloc&) { dk.valid = false; return false; }
++        const auto& c = mod_.man.c;
++        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
++        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
++        for (int v = 0; v < c.n_visits; ++v) {
++            if (c.is_swa[c.phys_for_visit(v)]) continue;
++            const size_t stride = (size_t)runner_.visit_kv_stride[v];
++            const size_t nb = (size_t)n * row * eb;
++            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)dst * stride * row * eb, runner_.kv_k[v].as<uint8_t>() + (size_t)src * stride * row * eb, nb);
++            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)dst * stride * row * eb, runner_.kv_v[v].as<uint8_t>() + (size_t)src * stride * row * eb, nb);
++        }
++        restore_ckpt(dk, dst, n);
++        ckpts_[dst].valid = false;
++        return true;
++    }
++
++    bool save_ckpt(PromptCkpt& ck, int slot, int seq_len) {
++        if (seq_len <= 0 || seq_len > runner_.max_ctx) return false;
+         const auto& c = mod_.man.c;
+         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+         const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
+-        PromptCkpt& ck = ckpts_[slot];
+         ck.valid = false;
+         runner_.snapshot_slot(slot, ck.sconv);
+         ck.swa_k.resize((size_t)c.n_visits);
+@@ -402,9 +465,7 @@ bool save_prompt_checkpoint(int slot, int seq_len) override {
+         return true;
+     }
+ 
+-    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+-        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
+-        PromptCkpt& ck = ckpts_[slot];
++    bool restore_ckpt(const PromptCkpt& ck, int slot, int seq_len) {
+         if (!ck.valid || ck.seq_len != seq_len) return false;
+         const auto& c = mod_.man.c;
+         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+@@ -1202,19 +1263,10 @@ int dflash2_spec_step_greedy(int slot, int32_t anchor_tok, int anchor_pos, int m
+         return 1 + acc;
+     }
+ 
+-    struct PromptCkpt {
+-        bool valid = false;
+-        int seq_len = 0;
+-        ink_metal::InkMetalRunner::SlotSconvSnap sconv;
+-        ink_metal::InkMetalDFlash2::RingSnap df2_ring;
+-        std::vector<float> frnn;
+-        std::vector<std::vector<uint8_t>> swa_k, swa_v;
+-        std::vector<uint16_t> dsp_k[3], dsp_v[3];
+-    };
+     void drop_ckpt(int slot) {
+-        if (slot >= 0 && slot < (int)ckpts_.size()) ckpts_[slot].valid = false;
++        if (slot >= 0 && slot < (int)ckpts_.size()) { ckpts_[slot].valid = false; shared_ckpts_[slot].valid = false; }
+     }
+-    std::vector<PromptCkpt> ckpts_;
++    std::vector<PromptCkpt> ckpts_, shared_ckpts_;
+     mtl::Context cx_;
+     ink_metal::InkMetalModel mod_;
+     ink_metal::InkMetalRunner runner_;

@@ -1,7 +1,7 @@
 From 092a4f78bf29120b493197b7d8833cfb320ab778 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 03:26:19 -0500
-Subject: [PATCH 20/51] metal: add an 8-row bucket to the prefill MoE MPP
+Subject: [PATCH 20/56] metal: add an 8-row bucket to the prefill MoE MPP
  kernels
 
 Experts with 1 to 8 remaining rows run an 8-row matmul instead of a

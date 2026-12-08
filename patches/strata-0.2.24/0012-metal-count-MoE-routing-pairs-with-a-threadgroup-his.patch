@@ -1,7 +1,7 @@
 From 18ddd47c65f6c0186f93e5f86f41d910e042ae7b Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 22:47:06 -0500
-Subject: [PATCH 12/51] metal: count MoE routing pairs with a threadgroup
+Subject: [PATCH 12/56] metal: count MoE routing pairs with a threadgroup
  histogram
 
 Each pair is counted once into a 128-bin integer histogram instead of

@@ -1,7 +1,7 @@
 From 13cbb33a9181d5ec0cce5b10343d1af9d8b0a7f8 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 43/51] metal: preserve S6_K unembed order in invariant windows
+Subject: [PATCH 43/56] metal: preserve S6_K unembed order in invariant windows
 
 Use the existing S6_K vector kernel for 5 to 16 requested logit rows
 when invariance is enabled. This avoids the half-precision matrix path

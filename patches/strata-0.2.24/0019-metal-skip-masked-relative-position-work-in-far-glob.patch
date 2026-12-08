@@ -1,7 +1,7 @@
 From fe72ebe314590e741805f78dff36550be8feec94 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 02:45:25 -0500
-Subject: [PATCH 19/51] metal: skip masked relative-position work in far
+Subject: [PATCH 19/56] metal: skip masked relative-position work in far
  global-attn blocks
 
 Precompute the clamped relative bias once per row and skip the loads,

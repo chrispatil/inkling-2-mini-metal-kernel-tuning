@@ -1,0 +1,598 @@
+From a2527d253919dd52f17d84bf750a0f1a0b5b20d6 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 55/56] serve: reuse clean pinned prefixes across requests
+
+Reuse aligned, full-chunk checkpoints at admission or on the first
+selected read. Keep the matched prefix when the requested pin grows.
+Require an explicit pin for relaxed matches and cross-slot copies.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_prefix_mock.cpp       |  73 ++++-
+ engine/src/inkling2/ink_serve.h               |  71 ++++-
+ .../src/inkling2/test_shared_prefix_copy.py   | 292 ++++++++++++++++++
+ 3 files changed, 422 insertions(+), 14 deletions(-)
+ create mode 100644 engine/src/inkling2/test_shared_prefix_copy.py
+
+diff --git a/engine/src/inkling2/ink_prefix_mock.cpp b/engine/src/inkling2/ink_prefix_mock.cpp
+index 775f4bbc0..399ab4ad3 100644
+--- a/engine/src/inkling2/ink_prefix_mock.cpp
++++ b/engine/src/inkling2/ink_prefix_mock.cpp
+@@ -4,17 +4,31 @@
+ 
+ namespace {
+ void require(bool ok) { if (!ok) std::abort(); }
++constexpr int kChunk = 64;   // cfg.bopts.chunk in main()
++int env_int(const char* name, int fallback) {
++    const char* v = std::getenv(name);
++    return v && *v ? std::atoi(v) : fallback;
++}
++// A slot's state is "clean" when it equals what a cold read of its tokens leaves: it only ever saw full kChunk-row steps, alone in the step,
++// starting at a multiple of kChunk (or was restored from a clean checkpoint).  A decode step, a short or shared step, or a restore from the
++// prompt-end checkpoint makes it unclean.  INK_TEST_SHAPE=1 makes the recurrent state depend on each step's shape, so an unclean state really
++// differs from a cold one (off: the state ignores step shapes, as the tests of upstream's exact-size pin need).
+ class MockBackend final : public ink2::InkBackend {
+-    struct Checkpoint { std::vector<int32_t> prefix; uint64_t recurrent = 0; };
+-    std::vector<int32_t> global[2];
+-    uint64_t recurrent[2] = {};
+-    int position[2] = {};
+-    Checkpoint prompt[2], shared[2];
++    struct Checkpoint { std::vector<int32_t> prefix; uint64_t recurrent = 0; bool clean = false; };
++    const bool shape_ = env_int("INK_TEST_SHAPE", 0) != 0;
++    const int step_us_ = env_int("INK_TEST_STEP_US", 0);
++    const int slots_ = env_int("INK_TEST_PARALLEL", 2);
++    std::vector<std::vector<int32_t>> global = std::vector<std::vector<int32_t>>(slots_);
++    std::vector<uint64_t> recurrent = std::vector<uint64_t>(slots_);
++    std::vector<int> position = std::vector<int>(slots_);
++    std::vector<char> clean = std::vector<char>(slots_, 1);
++    std::vector<Checkpoint> prompt = std::vector<Checkpoint>(slots_), shared = std::vector<Checkpoint>(slots_);
+     bool save(int s, int n, Checkpoint& ck) {
+         require(position[s] == n);
+         if (std::getenv("INK_TEST_NO_CHECKPOINT")) return false;
+         ck.prefix.assign(global[s].begin(), global[s].begin() + n);
+         ck.recurrent = recurrent[s];
++        ck.clean = clean[s];
+         return true;
+     }
+     bool restore(int s, int n, const Checkpoint& ck) {
+@@ -24,8 +38,15 @@ class MockBackend final : public ink2::InkBackend {
+         require(std::equal(ck.prefix.begin(), ck.prefix.end(), global[s].begin()));
+         position[s] = n;
+         recurrent[s] = ck.recurrent;
++        clean[s] = ck.clean;
+         return true;
+     }
++    // what attention would read: every global row up to and including `end`
++    uint64_t kv_hash(int s, int end) const {
++        uint64_t h = 1469598103934665603ull;
++        for (int i = 0; i <= end; ++i) h = (h ^ static_cast<uint32_t>(global[s][i])) * 1099511628211ull;
++        return h;
++    }
+     // what a real backend's teardown does to the stack below main (CUDA / driver calls, free lists): it reuses the frames the serve loop had
+ #if defined(_MSC_VER)
+     __declspec(noinline)
+@@ -53,17 +74,49 @@ public:
+     bool init(const ink2::InkModelFile&, const ink2::BackendOpts&, std::string&) override { return true; }
+     bool alloc_slot(int s, int, ink2::KvDtype, std::string&) override { reset_slot(s); return true; }
+     void free_slot(int s) override { reset_slot(s); }
+-    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
++    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; clean[s] = 1; prompt[s] = {}; shared[s] = {}; }
+     void snapshot_slot(int) override {}
+     void rollback_slot(int, int) override { std::abort(); }
+     bool selfcheck(std::string&) override { return true; }
+     bool save_prompt_checkpoint(int s, int n) override { return save(s, n, prompt[s]); }
+-    bool restore_prompt_checkpoint(int s, int n) override { return restore(s, n, prompt[s]); }
++    bool restore_prompt_checkpoint(int s, int n) override {
++        if (!restore(s, n, prompt[s])) return false;
++        clean[s] = 0;   // a conversation checkpoint was read in whatever steps the request had
++        return true;
++    }
+     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
+     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
+     bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
++    // Cross-slot copy of src's pinned checkpoint.  False for arguments no state could satisfy; the serve loop must gate everything else
++    // (the tokens, an overwritten source, an unclean source), so those abort here.
++    bool copy_shared_prefix(int src, int dst, int n) override {
++        if (src == dst || src < 0 || dst < 0 || src >= slots_ || dst >= slots_ || n <= 0) return false;
++        const Checkpoint& ck = shared[src];
++        if (ck.prefix.empty() || static_cast<int>(ck.prefix.size()) != n) return false;
++        require(global[src].size() >= ck.prefix.size());
++        require(std::equal(ck.prefix.begin(), ck.prefix.end(), global[src].begin()));
++        require(ck.clean);
++        global[dst].assign(ck.prefix.begin(), ck.prefix.end());
++        position[dst] = n;
++        recurrent[dst] = ck.recurrent;
++        clean[dst] = ck.clean;
++        shared[dst] = ck;
++        prompt[dst] = {};
++        return true;
++    }
+     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
+         int row = 0;
++        if (step_us_ > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us_));
++        std::vector<int> rows(slots_), first(slots_, -1);
++        for (int i = 0; i < b.n_tokens; ++i) {
++            ++rows[b.slot_ids[i]];
++            if (first[b.slot_ids[i]] < 0) first[b.slot_ids[i]] = b.pos[i];
++        }
++        for (int s = 0; s < slots_; ++s) {
++            if (!rows[s]) continue;
++            if (rows[s] != kChunk || b.n_tokens != kChunk || first[s] % kChunk) clean[s] = 0;
++            if (shape_) recurrent[s] = recurrent[s] * 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(rows[s]) * 65536 + (b.n_tokens - rows[s]) + 1;
++        }
+         for (int i = 0; i < b.n_tokens; ++i) {
+             int s = b.slot_ids[i], p = b.pos[i];
+             require(position[s] == p);
+@@ -73,7 +126,7 @@ public:
+             ++position[s];
+             if (b.want_logits[i]) {
+                 std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
+-                logits[row * 64 + 1 + recurrent[s] % 62] = 10.0f;
++                logits[row * 64 + 1 + (recurrent[s] + kv_hash(s, p)) % 62] = 10.0f;
+                 ++row;
+             }
+         }
+@@ -87,8 +140,8 @@ int main() {
+     model.m.c.eos_token_id = 63;
+     model.m.c.eot_token_id = 63;
+     ink2::ServeConfig cfg;
+-    cfg.bopts.parallel = 2;
+-    cfg.bopts.chunk = 64;
++    cfg.bopts.parallel = env_int("INK_TEST_PARALLEL", 2);
++    cfg.bopts.chunk = kChunk;
+     cfg.bopts.max_ctx = 32768;
+     cfg.draft_mode = "off";
+     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index 04dedab89..250399d83 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -488,6 +488,11 @@ struct ActiveReq {
+     std::vector<int32_t> shared_prefix;
+     int pin = 0;
+     bool shared_pending = false;
++    // Clean: the state equals a cold read of those tokens (aligned full single-slot chunks from 0, or copied from a clean one). Only a clean pinned
++    // checkpoint is matched beyond its own pin or copied to another slot. shared_clean belongs to shared_prefix; read_clean tracks this request's reads.
++    bool shared_clean = false;
++    bool read_clean = false;
++    bool read_started = false;                // the request has been selected to read at least once (the late copy is tried only then)
+     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
+     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
+     double t_start = 0.0;
+@@ -696,6 +701,46 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         });
+         priority.slot_change(slot, reader_remains);
+     };
++    // The slot, other than dst, whose clean pinned checkpoint is the longest one (above `above` tokens, fewer than the prompt) that starts `ids`; -1 if none.
++    auto find_prefix_source = [&](int dst, const std::vector<int32_t>& ids, int above, int& n_out) -> int {
++        if (!backend.supports_shared_checkpoint()) return -1;
++        int best = -1;
++        for (int s = 0; s < P; ++s) {
++            const auto& sp = reqs[s].shared_prefix;
++            const int n = static_cast<int>(sp.size());
++            if (s == dst || !reqs[s].shared_clean || n <= above || n >= static_cast<int>(ids.size())) continue;
++            if (!std::equal(sp.begin(), sp.end(), ids.begin())) continue;
++            best = s;
++            above = n_out = n;
++        }
++        return best;
++    };
++    auto copy_prefix = [&](int src, int dst, int n) -> bool {
++        const double t0 = now_s();
++        if (!backend.copy_shared_prefix(src, dst, n)) return false;
++        std::fprintf(stderr, "[ink-serve] prefix copy slot=%d from=%d n=%d ms=%.1f clean=%d\n", dst, src, n, (now_s() - t0) * 1000.0, reqs[src].shared_clean ? 1 : 0);
++        return true;
++    };
++    // After a copy of n tokens into rq's slot: the slot holds the prompt's first n tokens as its resident stream and as its pinned checkpoint.
++    auto adopt_copy = [&](ActiveReq& rq, int src, int n) {
++        rq.cached_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + n);
++        rq.shared_prefix = rq.cached_prefix;
++        rq.shared_clean = reqs[src].shared_clean;
++        rq.prompt_ckpt_prefix.clear();
++    };
++    // A request admitted while another slot was still reading toward the same prefix: at its first read step, copy that slot's checkpoint if it is there by now.
++    auto late_copy = [&](ActiveReq& rq) {
++        rq.read_started = true;
++        int n = 0;
++        const int src = rq.pin > 0 ? find_prefix_source(rq.slot, rq.prompt_ids, rq.prefill_pos, n) : -1;
++        if (src < 0 || !copy_prefix(src, rq.slot, n)) return;
++        adopt_copy(rq, src, n);
++        rq.shared_pending = false;
++        rq.read_clean = rq.shared_clean;
++        rq.reused_tokens = n;
++        rq.prefill_pos = rq.cur_pos = n;
++        if (n >= rq.ckpt_at) rq.ckpt_pending = false;
++    };
+     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
+         priority_slot_change(pg.slot);
+         rq.active = true;
+@@ -776,6 +821,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
+         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+         int reuse = 0;
++        bool from_shared = false;   // the reuse comes from a pinned (shared) checkpoint: it stays, and this request saves none of its own
+         if (pg.images.empty()) {
+             int full_match = 0;
+             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
+@@ -791,14 +837,24 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
+                 if (m == plen) ckpt_match = plen;
+             }
++            // The slot's own pinned checkpoint: of exactly the request's pin, as before; of another size only if it is clean (and the request pins at all).
+             int shared_match = 0;
+-            if (pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
++            if (pg.pin > 0 && !rq.shared_prefix.empty() && static_cast<int>(rq.shared_prefix.size()) < rq.prompt_len &&
++                (static_cast<int>(rq.shared_prefix.size()) == pg.pin || rq.shared_clean) &&
+                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
+-                shared_match = pg.pin;
++                shared_match = static_cast<int>(rq.shared_prefix.size());
+             }
+-            if (shared_match > full_match && shared_match > ckpt_match &&
++            // Another slot's clean pinned checkpoint, only when it reaches further than everything this slot holds itself.
++            int copy_n = 0;
++            const int copy_src = pg.pin > 0 ? find_prefix_source(rq.slot, rq.prompt_ids, std::max({full_match, ckpt_match, shared_match}), copy_n) : -1;
++            if (copy_src >= 0 && copy_prefix(copy_src, rq.slot, copy_n)) {
++                reuse = copy_n;
++                from_shared = true;
++                adopt_copy(rq, copy_src, copy_n);
++            } else if (shared_match > full_match && shared_match > ckpt_match &&
+                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
+                 reuse = shared_match;
++                from_shared = true;
+                 rq.cached_prefix = rq.shared_prefix;
+                 // The next branch overwrites global KV after the shared boundary.
+                 rq.prompt_ckpt_prefix.clear();
+@@ -810,6 +866,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             } else if (shared_match > 0 && shared_match > full_match &&
+                        backend.restore_shared_checkpoint(rq.slot, shared_match)) {
+                 reuse = shared_match;
++                from_shared = true;
+                 rq.cached_prefix = rq.shared_prefix;
+                 rq.prompt_ckpt_prefix.clear();
+             } else if (full_match > 0) {
+@@ -826,7 +883,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         }
+         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
+         rq.pin = pg.images.empty() ? pg.pin : 0;
+-        rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
++        rq.shared_pending = rq.pin > reuse && !from_shared && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
++        rq.read_clean = reuse == 0 || (from_shared && rq.shared_clean);
++        rq.read_started = false;
+         rq.reused_tokens = reuse;
+         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
+         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
+@@ -1313,6 +1372,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     // Whole-slot sequential prefill (1 full forward_seq per slot instead of 64x M=5 -> 15x faster C64 prefill!)
+                     int s = pf_slots[0];
+                     auto& rq = reqs[s];
++                    if (!rq.read_started) late_copy(rq);
+                     const int rem = rq.prompt_len - rq.prefill_pos;
+                     int take = std::min(rem, token_budget);
+                     // the checkpoint position is rq.ckpt_at (the prompt end - 1, or the tail-role checkpoint of #7241); a backend that saves the prompt-end checkpoint asynchronously
+@@ -1349,6 +1409,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     }
+                     for (int s : pf_slots) {
+                         auto& rq = reqs[s];
++                        if (!rq.read_started) late_copy(rq);
+                         const int rem = rq.prompt_len - rq.prefill_pos;
+                         int take = std::min(rem, per_slot);
+                         // #6627: Pause 1 token before prompt_len so we save the exact prompt-end checkpoint at prompt_len - 1!
+@@ -1424,6 +1485,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         for (int s = 0; s < P; ++s) {
+             if (prefill_fed[s] > 0) {
+                 auto& rq = reqs[s];
++                if (prefill_fed[s] != chunk_sz || rq.prefill_pos % chunk_sz != 0 || batch.n_tokens != prefill_fed[s]) rq.read_clean = false;
+                 for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_ids[rq.prefill_pos + k]);
+                 rq.prefill_pos += prefill_fed[s];
+                 rq.cur_pos = rq.prefill_pos;
+@@ -1433,6 +1495,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     rq.shared_prefix.clear();
+                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
+                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
++                        rq.shared_clean = rq.read_clean;
+                     }
+                 }
+                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
+diff --git a/engine/src/inkling2/test_shared_prefix_copy.py b/engine/src/inkling2/test_shared_prefix_copy.py
+new file mode 100644
+index 000000000..7779ad64f
+--- /dev/null
++++ b/engine/src/inkling2/test_shared_prefix_copy.py
+@@ -0,0 +1,292 @@
++"""Cross-slot shared-prefix copy (design/prefix-cache-plan.md rev 3), CPU only, on the mock backend of ink_prefix_mock.cpp.
++
++The mock runs with INK_TEST_SHAPE=1: its recurrent state depends on the shape of every step a slot was fed (rows of the slot, rows of the
++others), so a state that was not read in full 64-row steps alone differs from a cold read, and a wrong copy changes the generated tokens.
++Every result is compared with the tokens of a fresh engine that reads the same prompt cold.  Pins are multiples of the mock's chunk (64).
++test_shared_prefix.py (upstream's) is separate and unchanged.
++"""
++import os
++import queue
++import subprocess
++import sys
++import threading
++import time
++import unittest
++
++ENGINE = sys.argv.pop(1)
++CHUNK = 64
++
++
++def seq(seed, n):
++    """n token ids in 1..62 (the mock's vocabulary is 64 with 63 = EOS)."""
++    out, x = [], seed * 7919 + 13
++    for _ in range(n):
++        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
++        out.append(1 + (x >> 8) % 62)
++    return out
++
++
++def differs(ids, at):
++    """ids with the token at `at` changed."""
++    out = list(ids)
++    out[at] = out[at] % 62 + 1
++    return out
++
++
++class Engine:
++    def __init__(self, parallel=2, step_us=0, min_slot=None):
++        env = dict(os.environ, INK_TEST_SHAPE="1", INK_TEST_PARALLEL=str(parallel))
++        if step_us:
++            env["INK_TEST_STEP_US"] = str(step_us)
++        if min_slot is not None:
++            env["STRATA_INK_PREFILL_MIN_SLOT"] = str(min_slot)
++        self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
++        self.err = []                  # stderr lines
++        self.lines = queue.Queue()
++        threading.Thread(target=lambda: [self.err.append(l.rstrip("\n")) for l in self.p.stderr], daemon=True).start()
++        threading.Thread(target=lambda: [self.lines.put(l.rstrip("\n")) for l in self.p.stdout], daemon=True).start()
++        self.slot = {}                 # slot -> {tokens, reuse, done}
++        self.pp = []
++        while not self.next_line(10).startswith("READY "):
++            pass
++
++    def next_line(self, timeout=20):
++        try:
++            return self.lines.get(timeout=timeout)
++        except queue.Empty:
++            raise AssertionError("no output from the engine; stderr: %s" % self.err[-5:])
++
++    def submit(self, slot, ids, pin=None, max_new=12):
++        """BGEN with slot_read=1: DONE (with the admission's reuse) and BADM at admission, tokens as BT, BDONE at the end."""
++        self.slot[slot] = {"tokens": [], "reuse": None, "done": False, "bdone": ""}
++        cmd = f"BGEN {slot} {max_new} slot_read=1" + (f" pin={pin}" if pin else "")
++        self.p.stdin.write(cmd + " " + ",".join(map(str, ids)) + "\n")
++        self.p.stdin.flush()
++        while self.slot[slot]["reuse"] is None:
++            self.pump(1)
++        return self.slot[slot]
++
++    def pump(self, timeout=20):
++        line = self.next_line(timeout)
++        f = line.split()
++        if f[0] == "ERR":
++            raise AssertionError(line)
++        if f[0] == "DONE":
++            for st in self.slot.values():           # the DONE of a slot_read request belongs to the one still awaiting it
++                if st["reuse"] is None:
++                    st["reuse"] = int(f[-1])
++                    break
++        elif f[0] == "BT":
++            self.slot[int(f[1])]["tokens"].append(int(f[2]))
++        elif f[0] == "BDONE":
++            st = self.slot[int(f[1])]
++            st["done"], st["bdone"] = True, line
++        return line
++
++    def wait(self, *slots):
++        while not all(self.slot[s]["done"] for s in slots):
++            self.pump()
++        return [self.slot[s] for s in slots]
++
++    def run(self, slot, ids, pin=None, max_new=12):
++        self.submit(slot, ids, pin, max_new)
++        return self.wait(slot)[0]
++
++    def copies(self):
++        time.sleep(0.1)                # stderr arrives on its own pipe
++        return [l for l in self.err if l.startswith("[ink-serve] prefix copy ")]
++
++    def close(self):
++        self.p.stdin.write("QUIT\n")
++        self.p.stdin.flush()
++        self.p.stdin.close()
++        self.p.wait(timeout=10)
++        if self.p.returncode:
++            raise AssertionError(f"engine exit {self.p.returncode}: {self.err[-5:]}")
++
++
++# The plan's regression, scaled to the mock's chunk: root pins 128 (17,920), the subagents pin 192 (18,432) and differ from 128 on.
++P = seq(1, 128)
++ROOT = P + seq(2, 70)
++SUB1 = P + seq(3, 64) + seq(4, 40)
++SUB2 = P + seq(5, 64) + seq(6, 40)
++SUB3 = P + seq(7, 64) + seq(8, 40)
++
++
++class Base(unittest.TestCase):
++    cold_cache = {}
++
++    def engine(self, **kw):
++        e = Engine(**kw)
++        self.addCleanup(e.close)
++        return e
++
++    def cold(self, ids, max_new=12):
++        key = (tuple(ids), max_new)
++        if key not in Base.cold_cache:
++            e = Engine(parallel=1)
++            try:
++                Base.cold_cache[key] = e.run(0, ids, max_new=max_new)["tokens"]
++            finally:
++                e.close()
++        return Base.cold_cache[key]
++
++    def check(self, r, ids, reuse):
++        self.assertEqual(r["reuse"], reuse)
++        self.assertEqual(r["tokens"], self.cold(ids))
++
++
++class ColdReference(Base):
++    def test_a_slot_read_alone_equals_the_cold_reference_and_an_unclean_read_does_not(self):
++        e = self.engine(parallel=3, step_us=3000)
++        self.assertEqual(e.run(1, SUB1)["tokens"], self.cold(SUB1))
++        # the same prompt read beside a decoder (63-row chunks) must differ in this mock; otherwise the tests below prove nothing
++        e.submit(2, seq(9, 5), max_new=100)
++        beside = e.run(0, SUB1)["tokens"]
++        self.assertNotEqual(beside, self.cold(SUB1))
++        e.wait(2)
++
++
++class CrossSlotCopy(Base):
++    def test_root_sub1_sub2_across_slots_both_reuse_the_root_checkpoint(self):
++        e = self.engine(parallel=3)
++        self.check(e.run(0, ROOT, pin=128), ROOT, 0)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 128)
++        self.assertEqual(len(e.copies()), 1)
++        self.assertIn("slot=1 from=0 n=128 ", e.copies()[0])
++        self.assertTrue(e.copies()[0].endswith("clean=1"))
++        self.check(e.run(2, SUB2, pin=192), SUB2, 128)            # slot 1 did not replace its checkpoint, slot 0 still has 128
++        self.assertIn("slot=2 from=0 n=128 ", e.copies()[1])
++        # slot 1 keeps the 128 checkpoint after its own request: the next sub, in slot 1 itself, restores it (no copy)
++        self.check(e.run(1, SUB3, pin=192), SUB3, 128)
++        self.assertEqual(len(e.copies()), 2)
++
++    def test_the_same_three_in_one_slot(self):
++        e = self.engine(parallel=3)
++        self.check(e.run(0, ROOT, pin=128), ROOT, 0)
++        self.check(e.run(0, SUB1, pin=192), SUB1, 128)
++        self.check(e.run(0, SUB2, pin=192), SUB2, 128)            # the checkpoint is still the root's 128 after each
++        self.check(e.run(0, SUB3, pin=192), SUB3, 128)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_copy_of_a_copy_after_the_first_slot_is_overwritten(self):
++        e = self.engine(parallel=3)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 128)            # slot 1 holds a copy of slot 0's checkpoint
++        self.assertEqual(e.run(0, seq(11, 300), pin=128)["reuse"], 0)    # slot 0 now holds another prefix: A is gone
++        self.check(e.run(2, SUB2, pin=192), SUB2, 128)            # a clean copy stays clean: slot 2 copies from slot 1
++        self.assertIn("slot=2 from=1 n=128 ", e.copies()[-1])
++        self.assertTrue(e.copies()[-1].endswith("clean=1"))
++
++    def test_the_longest_matching_checkpoint_wins(self):
++        e = self.engine(parallel=3)
++        deep = P + seq(3, 64)                                      # 192 tokens
++        e.run(0, deep + seq(4, 40), pin=192)
++        e.run(1, ROOT, pin=128)
++        again = deep + seq(21, 30)
++        self.check(e.run(2, again, pin=192), again, 192)
++        self.assertIn("from=0 n=192 ", e.copies()[-1])
++
++
++class LateCopy(Base):
++    def test_a_request_admitted_while_the_source_still_reads_copies_at_its_first_read_step(self):
++        # one slot reads at a time (MIN_SLOT 64 = chunk), each step takes 20 ms: slot 1 is admitted long before slot 0's pin
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK)
++        long_root = P + seq(2, 640)
++        e.submit(0, long_root, pin=128, max_new=1)
++        b = e.submit(1, SUB1, pin=192, max_new=12)
++        self.assertEqual(b["reuse"], 0)                            # admitted before slot 0 had its checkpoint: DONE says 0
++        e.wait(0, 1)
++        self.assertEqual(b["tokens"], self.cold(SUB1))
++        self.assertEqual(len(e.copies()), 1)
++        self.assertIn("slot=1 from=0 n=128 ", e.copies()[0])
++        # the copy is slot 1's resident stream: its next turn is a continuation of what the slot holds (reuse far past the 128)
++        nxt = e.run(1, SUB1 + b["tokens"] + seq(31, 20), pin=192)
++        self.assertGreater(nxt["reuse"], len(SUB1))
++
++    def test_a_late_request_whose_source_never_gets_the_checkpoint_reads_cold(self):
++        e = self.engine(parallel=2, step_us=5000, min_slot=CHUNK)
++        e.submit(0, P + seq(2, 300), pin=128, max_new=1)
++        other = seq(40, 200) + seq(41, 10)
++        e.submit(1, other, pin=192, max_new=12)                    # a different prefix altogether
++        e.wait(0, 1)
++        self.assertEqual(e.slot[1]["tokens"], self.cold(other))
++        self.assertEqual(e.copies(), [])
++
++
++class NoCopy(Base):
++    def test_wrong_token_inside_the_prefix_reads_cold(self):
++        for at in (0, 5, 63, 64, 127):
++            with self.subTest(at=at):
++                e = self.engine(parallel=2)
++                e.run(0, ROOT, pin=128)
++                wrong = differs(SUB1, at)
++                self.check(e.run(1, wrong, pin=192), wrong, 0)
++                self.assertEqual(e.copies(), [])
++
++    def test_the_source_slot_reset_or_overwritten_before_the_copy(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        e.run(0, seq(50, 100), pin=64)                             # reuse 0: slot 0 is reset, its 128 checkpoint is gone
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_an_unpinned_branch_that_overwrites_the_sources_rows(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        e.run(0, P[:70] + seq(51, 80))                             # no pin; shares 70 tokens with the held stream, overwrites rows 70.. of slot 0
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_an_unaligned_pin_is_never_clean(self):
++        e = self.engine(parallel=2)
++        unaligned = P[:100] + seq(2, 70)
++        e.run(0, unaligned, pin=100)
++        again = P[:100] + seq(3, 70)
++        self.assertEqual(e.run(1, again, pin=100)["reuse"], 0)     # upstream's exact-size restore is same-slot only
++        self.assertEqual(e.copies(), [])
++        # the slot's own exact-pin restore still works (not exact against a cold read: an unaligned checkpoint, as upstream)
++        self.assertEqual(e.run(1, differs(again, 120), pin=100)["reuse"], 100)
++
++    def test_a_source_read_beside_a_decoder_is_unclean(self):
++        e = self.engine(parallel=3, step_us=3000)
++        e.submit(2, seq(9, 5), max_new=100)                        # a decoder: slot 0's reads are 63 rows
++        e.run(0, ROOT, pin=128)
++        e.wait(2)                                                  # the decoder ends before the next read, which then runs alone
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_source_that_started_from_a_held_stream_is_unclean(self):
++        e = self.engine(parallel=2)
++        first = seq(60, 94)
++        e.run(0, first)                                            # no pin: slot 0 holds this conversation
++        second = first + seq(61, 40) + seq(62, 60)
++        e.run(0, second, pin=128)                                  # reads [93, 128) after the held stream: a short step
++        third = second[:128] + seq(63, 70)
++        self.check(e.run(1, third, pin=192), third, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_request_without_a_pin_does_not_copy(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_prompt_that_ends_at_the_checkpoint_is_not_a_match(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, P, pin=64), P, 0)                      # the prompt is exactly the 128 tokens: reuse must stay below the prompt
++        self.assertEqual(e.copies(), [])
++        one_more = P + [7]
++        self.check(e.run(1, one_more, pin=64), one_more, 128)      # one token longer: the whole 128 is reusable
++        self.assertEqual(len(e.copies()), 1)
++
++    def test_a_cold_engine_without_pins_has_no_copies(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT)
++        self.check(e.run(1, SUB1), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++
++if __name__ == "__main__":
++    unittest.main()

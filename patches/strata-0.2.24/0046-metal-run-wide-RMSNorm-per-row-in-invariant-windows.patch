@@ -1,7 +1,7 @@
 From 60705409e00a48b6fa6ba992c948ffa02f5652a6 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Sat, 5 Dec 2026 08:14:44 -0800
-Subject: [PATCH 46/51] metal: run wide RMSNorm per row in invariant windows
+Subject: [PATCH 46/56] metal: run wide RMSNorm per row in invariant windows
 
 When single-token RMSNorm uses a 1,024-thread group, use the same
 strided accumulation and SIMD reduction for each row of an invariant

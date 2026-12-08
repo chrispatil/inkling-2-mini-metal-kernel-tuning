@@ -1,7 +1,7 @@
 From 311a924d4bff009e69d1d01620fd7e368d4ea84d Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Wed, 25 Nov 2026 11:35:32 -0500
-Subject: [PATCH 05/51] metal: fuse K/V ShortConv, norm and cache store in
+Subject: [PATCH 05/56] metal: fuse K/V ShortConv, norm and cache store in
  one-token decode
 
 One dispatch per head replaces three, removing a dispatch and a barrier

@@ -1,7 +1,7 @@
 From 653e916f6031f3a815cd067be39a02351ec7f3e3 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 11:09:06 -0500
-Subject: [PATCH 39/51] metal: size the DSpark local K/V ring and the FP8 K/V
+Subject: [PATCH 39/56] metal: size the DSpark local K/V ring and the FP8 K/V
  memory budget
 
 What is left of our ring fix on v0.2.24. Upstream's PR #7098 (by

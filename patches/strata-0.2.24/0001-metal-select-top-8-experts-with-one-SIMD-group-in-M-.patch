@@ -1,7 +1,7 @@
 From 33c17410a2d34c9dca23d9f085469408631f4c56 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Tue, 24 Nov 2026 22:30:26 -0500
-Subject: [PATCH 01/51] metal: select top-8 experts with one SIMD group in M=1
+Subject: [PATCH 01/56] metal: select top-8 experts with one SIMD group in M=1
  router plans
 
 Replace the serial 8 x 128 score scan with one SIMD group holding four

@@ -1,7 +1,7 @@
 From 14e18d495203c3192cbfba830c7a104f349d1287 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Fri, 27 Nov 2026 09:20:03 -0500
-Subject: [PATCH 37/51] mtl_rt: stop when Metal returns a nil command buffer or
+Subject: [PATCH 37/56] mtl_rt: stop when Metal returns a nil command buffer or
  encoder
 
 A nil encoder silently does nothing, so a step could be reported done

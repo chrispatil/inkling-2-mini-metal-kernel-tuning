@@ -1,7 +1,7 @@
 From e52950243a1fd9e52dec3d2f76ed1ae410553d21 Mon Sep 17 00:00:00 2001
 From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
 Date: Thu, 26 Nov 2026 02:30:49 -0500
-Subject: [PATCH 18/51] metal: use the 16x64 MPP tile for GEMMs with N <= 64
+Subject: [PATCH 18/56] metal: use the 16x64 MPP tile for GEMMs with N <= 64
 
 The controller-down GEMM (M=512, N=64) launches 32 threadgroups instead
 of 8 on a 40-core GPU. Same matmul descriptor, so results are identical.
