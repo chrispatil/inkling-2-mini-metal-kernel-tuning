@@ -1,0 +1,63 @@
+From 06b9db9fdd1b95671df5215715e0fba961d57385 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 07:21:30 -0500
+Subject: [PATCH 24/56] metal: sum 1024-thread kernel partials with one
+ simd_sum
+
+In RMSNorm and depth-mix apply, the 32 SIMD-group partials are reduced
+with one simd_sum instead of 32 serial adds per thread, with fewer
+barriers. FP32 order changes.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++0.97% (SE 0.08), decode (10k context) +0.57% (SE 0.17).
+
+Candidate: fable-010-wide-kernels-simd-partials
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 19 +++++++++++++++----
+ 1 file changed, 15 insertions(+), 4 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 90983bb83..b1abb69d9 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -226,8 +226,13 @@ kernel void ink_mix_pair_apply_wide(device const float* blocks [[buffer(0)]], de
+     device const float* w = queries + size_t(q) * INK_D;
+     float css = 0.0f, cdt = 0.0f;
+     for (uint d = tid; d < INK_D; d += 1024) { float v = cur[d]; css += v*v; cdt += v*w[d]; }
+-    float cinv = rsqrt(ops_tg_sum(css, sh, tid, 1024) / float(INK_D) + INK_RMS_EPS);
+-    float cscore = ops_tg_sum(cdt, sh, tid, 1024) * cinv * (1.0f / 48.0f);
++    // A 1024-thread group has 32 SIMD groups of 32 lanes: lane i loads partial i and one simd_sum gives the total.
++    threadgroup float shd[32];
++    const float pcs = simd_sum(css), pcd = simd_sum(cdt);
++    if ((tid & 31u) == 0u) { sh[tid >> 5] = pcs; shd[tid >> 5] = pcd; }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float cinv = rsqrt(simd_sum(sh[tid & 31u]) / float(INK_D) + INK_RMS_EPS);
++    float cscore = simd_sum(shd[tid & 31u]) * cinv * (1.0f / 48.0f);
+     if (!tid) {
+         device const float2* a = scores + q*8;
+         float mx = -1e30f, sum = 0.0f;
+@@ -248,7 +253,10 @@ kernel void ink_mix_pair_apply_wide(device const float* blocks [[buffer(0)]], de
+         dst[d] = v; if (norm) ss += v*v;
+     }
+     if (norm) {
+-        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 1024) / float(INK_D) + INK_RMS_EPS);
++        const float pss = simd_sum(ss);
++        if ((tid & 31u) == 0u) sh[tid >> 5] = pss;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        float inv = rsqrt(simd_sum(sh[tid & 31u]) / float(INK_D) + INK_RMS_EPS);
+         device const float* nw = q == 0 ? nw0 : q == 1 ? nw1 : nw2;
+         for (uint d=tid; d<INK_D; d+=1024) dst[d] = dst[d]*inv*nw[d];
+     }
+@@ -652,7 +660,10 @@ kernel void ink_rms_norm_wide_m1(
+         const float v = x_in[d];
+         ss += v * v;
+     }
+-    const float inv = rsqrt(ops_tg_sum(ss, sh, tid, 1024) / float(D) + INK_RMS_EPS);
++    const float part = simd_sum(ss);
++    if ((tid & 31u) == 0u) sh[tid >> 5] = part;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float inv = rsqrt(simd_sum(sh[tid & 31u]) / float(D) + INK_RMS_EPS);
+     for (uint d = tid; d < uint(D); d += 1024) y_out[d] = x_in[d] * inv * w[d];
+ }
+ 

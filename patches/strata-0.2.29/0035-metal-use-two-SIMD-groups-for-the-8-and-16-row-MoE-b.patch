@@ -1,0 +1,239 @@
+From 53b7b255eb3107fbba77751f54bcc478bbf348c4 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 04:44:48 -0500
+Subject: [PATCH 35/56] metal: use two SIMD groups for the 8- and 16-row MoE
+ buckets
+
+64 threads instead of 128 double the per-group MMA tiles and halve
+barrier participants; larger buckets stay at four groups. Results are
+identical.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.74% (SE
+0.06).
+
+Candidate: neon-052-moe-small-8-16-sg2
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 104 +++++++++++++-----
+ engine/src/inkling2/metal/ink_metal_runner.h  |   8 +-
+ 2 files changed, 80 insertions(+), 32 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index 73e1b3f77..34ccf8c8f 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -721,7 +721,7 @@ static inline void mpp_dec_sk_32(device const uchar* row_ptr, int code, int col,
+ // Direct Zero-DRAM-Write Grouped-Expert w13 + fused exact SITU (TK=64 -> 8 KB sB, max occupancy!)
+ // CODEC: 15=SF4, 16=MX8, 0=Generic | NTILE: 1 (TM rows) or 2 (2*TM=128 rows, 2x weight reuse!)
+ // indirect grid (n_tiles, 36, 1) [L2-swizzled!], 128 threads (4 SGs)
+-template <int CODEC, int TM, int NTILE>
++template <int CODEC, int TM, int NTILE, int SG = 4>
+ kernel void ink_mpp_moe_gu_dir(
+     device const uchar* sec4           [[buffer(0)]],
+     device const InkExpertDevMpp* ex   [[buffer(1)]],
+@@ -733,7 +733,7 @@ kernel void ink_mpp_moe_gu_dir(
+     device const uchar* sec4_3         [[buffer(7)]],
+     uint2 tg  [[threadgroup_position_in_grid]],
+     ushort tid [[thread_index_in_threadgroup]]) {
+-    constexpr int TN = 64, TK = 64, SG = 4, NTH = 128;
++    constexpr int TN = 64, TK = 64, NTH = SG * 32;
+     constexpr int W_HALVES = TN * TK;       // 64*64 = 8 KB
+     constexpr int O_HALVES = 2 * TM * TN;   // 16 KB (TM=64) / 8 KB (TM=32) / 4 KB (TM=16)
+     constexpr int S_HALVES = W_HALVES > O_HALVES ? W_HALVES : O_HALVES;
+@@ -748,7 +748,8 @@ kernel void ink_mpp_moe_gu_dir(
+     const int gcode = (CODEC == 0) ? int(ed.gu_code) : CODEC;
+     const float sf4_outer = (gcode == 15) ? (((device const float*)body)[0] / ((device const float*)body)[1]) : 0.0f;
+     const size_t sk_rowb = (CODEC == 0 && gcode != 15 && gcode != 16) ? (9ul * size_t(mpp_sk_sb_bytes(gcode))) : 0ul;
+-    const int br = int(tid >> 1), hi = int(tid & 1u);
++    const int br = (SG == 2) ? int(tid) : int(tid >> 1);
++    const int hi = (SG == 2) ? 0 : int(tid & 1u);
+     const int gn = n0 + br;
+ 
+     tensor<device half, dextents<int32_t, 2>, tensor_inline> tX(XS, dextents<int32_t, 2>(2304, 1 << 24));
+@@ -767,18 +768,40 @@ kernel void ink_mpp_moe_gu_dir(
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     for (int k0 = 0; k0 < 2304; k0 += TK) {
+-        threadgroup half4* d = (threadgroup half4*)(sMem + br * TK + hi * 32);
+-        if constexpr (CODEC == 15) {
+-            mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, hi, d);
+-        } else if constexpr (CODEC == 16) {
+-            mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, hi, d);
++        if constexpr (SG == 2) {
++            threadgroup half4* d = (threadgroup half4*)(sMem + br * TK);
++            if constexpr (CODEC == 15) {
++                mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, 0, d + 0);
++                mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, 1, d + 8);
++            } else if constexpr (CODEC == 16) {
++                mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, 0, d + 0);
++                mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, 1, d + 8);
++            } else {
++                if (gcode == 15) {
++                    mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, 0, d + 0);
++                    mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, 1, d + 8);
++                } else if (gcode == 16) {
++                    mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, 0, d + 0);
++                    mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, 1, d + 8);
++                } else {
++                    mpp_dec_sk_32(body + 2304 + (size_t)gn * sk_rowb, gcode, k0 + 0, d + 0);
++                    mpp_dec_sk_32(body + 2304 + (size_t)gn * sk_rowb, gcode, k0 + 32, d + 8);
++                }
++            }
+         } else {
+-            if (gcode == 15) {
++            threadgroup half4* d = (threadgroup half4*)(sMem + br * TK + hi * 32);
++            if constexpr (CODEC == 15) {
+                 mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, hi, d);
+-            } else if (gcode == 16) {
++            } else if constexpr (CODEC == 16) {
+                 mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, hi, d);
+             } else {
+-                mpp_dec_sk_32(body + 2304 + (size_t)gn * sk_rowb, gcode, k0 + hi * 32, d);
++                if (gcode == 15) {
++                    mpp_dec_sf4_32(body + 16, body + 16 + 2654208, sf4_outer, 1152, 144, gn, k0, hi, d);
++                } else if (gcode == 16) {
++                    mpp_dec_mx8_32(body, body + 5308416, 2304, 72, gn, k0, hi, d);
++                } else {
++                    mpp_dec_sk_32(body + 2304 + (size_t)gn * sk_rowb, gcode, k0 + hi * 32, d);
++                }
+             }
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -819,7 +842,7 @@ kernel void ink_mpp_moe_gu_dir(
+ 
+ // Direct Zero-DRAM-Write Grouped-Expert w2 (TK=64 -> 8 KB SLM, max occupancy!)
+ // indirect grid (n_tiles, 36, 1) [L2-swizzled!], 128 threads (4 SGs)
+-template <int CODEC, int TM, int NTILE>
++template <int CODEC, int TM, int NTILE, int SG = 4>
+ kernel void ink_mpp_moe_dn_dir(
+     device const uchar* sec4           [[buffer(0)]],
+     device const InkExpertDevMpp* ex   [[buffer(1)]],
+@@ -831,7 +854,7 @@ kernel void ink_mpp_moe_dn_dir(
+     device const uchar* sec4_3         [[buffer(7)]],
+     uint2 tg  [[threadgroup_position_in_grid]],
+     ushort tid [[thread_index_in_threadgroup]]) {
+-    constexpr int TN = 64, TK = 64, SG = 4;
++    constexpr int TN = 64, TK = 64;
+     threadgroup half sB[TN * TK];
+ 
+     const int4 tl = tiles[tg.x];
+@@ -842,7 +865,8 @@ kernel void ink_mpp_moe_dn_dir(
+     const int dcode = (CODEC == 0) ? int(ed.dn_code) : CODEC;
+     const float sf4_outer = (dcode == 15) ? (((device const float*)body)[2] / ((device const float*)body)[3]) : 0.0f;
+     const size_t sk_pairb = (CODEC == 0 && dcode != 15 && dcode != 16) ? (9ul * size_t(mpp_sk_sb_bytes(dcode))) : 0ul;
+-    const int br = int(tid >> 1), hi = int(tid & 1u);
++    const int br = (SG == 2) ? int(tid) : int(tid >> 1);
++    const int hi = (SG == 2) ? 0 : int(tid & 1u);
+     const int gn = d0 + br;
+ 
+     tensor<device half,  dextents<int32_t, 2>, tensor_inline> tH(HS, dextents<int32_t, 2>(1152, 1 << 24));
+@@ -862,20 +886,44 @@ kernel void ink_mpp_moe_dn_dir(
+     threadgroup_barrier(mem_flags::mem_threadgroup);
+ 
+     for (int k0 = 0; k0 < 1152; k0 += TK) {
+-        threadgroup half4* d = (threadgroup half4*)(sB + br * TK + hi * 32);
+-        if constexpr (CODEC == 15) {
+-            mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, hi, d);
+-        } else if constexpr (CODEC == 16) {
+-            mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, hi, d);
++        if constexpr (SG == 2) {
++            threadgroup half4* d = (threadgroup half4*)(sB + br * TK);
++            if constexpr (CODEC == 15) {
++                mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, 0, d + 0);
++                mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, 1, d + 8);
++            } else if constexpr (CODEC == 16) {
++                mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, 0, d + 0);
++                mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, 1, d + 8);
++            } else {
++                if (dcode == 15) {
++                    mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, 0, d + 0);
++                    mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, 1, d + 8);
++                } else if (dcode == 16) {
++                    mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, 0, d + 0);
++                    mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, 1, d + 8);
++                } else {
++                    const int rp = gn >> 1;
++                    const int col_base = ((gn & 1) ? 1152 : 0) + k0;
++                    mpp_dec_sk_32(body + ed.dn_off + (size_t)rp * sk_pairb, dcode, col_base + 0, d + 0);
++                    mpp_dec_sk_32(body + ed.dn_off + (size_t)rp * sk_pairb, dcode, col_base + 32, d + 8);
++                }
++            }
+         } else {
+-            if (dcode == 15) {
++            threadgroup half4* d = (threadgroup half4*)(sB + br * TK + hi * 32);
++            if constexpr (CODEC == 15) {
+                 mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, hi, d);
+-            } else if (dcode == 16) {
++            } else if constexpr (CODEC == 16) {
+                 mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, hi, d);
+             } else {
+-                const int rp = gn >> 1;
+-                const int col_p = ((gn & 1) ? 1152 : 0) + k0 + hi * 32;
+-                mpp_dec_sk_32(body + ed.dn_off + (size_t)rp * sk_pairb, dcode, col_p, d);
++                if (dcode == 15) {
++                    mpp_dec_sf4_32(body + ed.dn_off, body + ed.dn_off + 1327104, sf4_outer, 576, 72, gn, k0, hi, d);
++                } else if (dcode == 16) {
++                    mpp_dec_mx8_32(body + ed.dn_off, body + ed.dn_off + 2654208, 1152, 36, gn, k0, hi, d);
++                } else {
++                    const int rp = gn >> 1;
++                    const int col_p = ((gn & 1) ? 1152 : 0) + k0 + hi * 32;
++                    mpp_dec_sk_32(body + ed.dn_off + (size_t)rp * sk_pairb, dcode, col_p, d);
++                }
+             }
+         }
+         threadgroup_barrier(mem_flags::mem_threadgroup);
+@@ -892,10 +940,10 @@ kernel void ink_mpp_moe_dn_dir(
+ }
+ 
+ #define INK_MPP_DIR_SET(CNAME, CODE) \
+-    template [[host_name("ink_mpp_moe_gu_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_gu_dir<CODE, 8, 1>)  ink_mpp_moe_gu_dir<CODE, 8, 1>; \
+-    template [[host_name("ink_mpp_moe_dn_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_dn_dir<CODE, 8, 1>)  ink_mpp_moe_dn_dir<CODE, 8, 1>; \
+-    template [[host_name("ink_mpp_moe_gu_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 16, 1>) ink_mpp_moe_gu_dir<CODE, 16, 1>; \
+-    template [[host_name("ink_mpp_moe_dn_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 16, 1>) ink_mpp_moe_dn_dir<CODE, 16, 1>; \
++    template [[host_name("ink_mpp_moe_gu_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_gu_dir<CODE, 8, 1, 2>)  ink_mpp_moe_gu_dir<CODE, 8, 1, 2>; \
++    template [[host_name("ink_mpp_moe_dn_" CNAME "_8")]]   kernel decltype(ink_mpp_moe_dn_dir<CODE, 8, 1, 2>)  ink_mpp_moe_dn_dir<CODE, 8, 1, 2>; \
++    template [[host_name("ink_mpp_moe_gu_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 16, 1, 2>) ink_mpp_moe_gu_dir<CODE, 16, 1, 2>; \
++    template [[host_name("ink_mpp_moe_dn_" CNAME "_16")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 16, 1, 2>) ink_mpp_moe_dn_dir<CODE, 16, 1, 2>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 32, 1>) ink_mpp_moe_gu_dir<CODE, 32, 1>; \
+     template [[host_name("ink_mpp_moe_dn_" CNAME "_32")]]  kernel decltype(ink_mpp_moe_dn_dir<CODE, 32, 1>) ink_mpp_moe_dn_dir<CODE, 32, 1>; \
+     template [[host_name("ink_mpp_moe_gu_" CNAME "_64")]]  kernel decltype(ink_mpp_moe_gu_dir<CODE, 64, 1>) ink_mpp_moe_gu_dir<CODE, 64, 1>; \
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 88f3443cd..8cff59d7d 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2515,7 +2515,7 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d16;
+                     d16.barrier = false;
+-                    d16.p = pick_gu(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = 128; d16.indirect = &b_mpp_meta;
++                    d16.p = pick_gu(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = use_dbuf ? 128 : 64; d16.indirect = &b_mpp_meta;
+                     d16.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                 mtl::Arg::B(b_mpp_xs), mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_tiles_16),
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+@@ -2524,7 +2524,7 @@ struct InkMetalRunner {
+                 if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+                     d8.barrier = false;
+-                    d8.p = use_dbuf ? &p_mpp_moe_gu_dbuf[gu_ci][0] : &p_mpp_moe_gu_dir[gu_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
++                    d8.p = use_dbuf ? &p_mpp_moe_gu_dbuf[gu_ci][0] : &p_mpp_moe_gu_dir[gu_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = use_dbuf ? 128 : 64; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_xs), mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_tiles_8),
+                                mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+@@ -2560,7 +2560,7 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d16;
+                     d16.barrier = false;
+-                    d16.p = pick_dn(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = 128; d16.indirect = &b_mpp_meta;
++                    d16.p = pick_dn(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = use_dbuf ? 128 : 64; d16.indirect = &b_mpp_meta;
+                     d16.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                 mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_tiles_16),
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+@@ -2569,7 +2569,7 @@ struct InkMetalRunner {
+                 if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+                     d8.barrier = false;
+-                    d8.p = use_dbuf ? &p_mpp_moe_dn_dbuf[dn_ci][0] : &p_mpp_moe_dn_dir[dn_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = 128; d8.indirect = &b_mpp_meta;
++                    d8.p = use_dbuf ? &p_mpp_moe_dn_dbuf[dn_ci][0] : &p_mpp_moe_dn_dir[dn_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = use_dbuf ? 128 : 64; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_tiles_8),
+                                mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};

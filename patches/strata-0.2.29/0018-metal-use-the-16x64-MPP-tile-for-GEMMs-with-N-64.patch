@@ -1,0 +1,30 @@
+From 7bea35bde702dbb65cf4f1b9ad2fd0e412939c9a Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 02:30:49 -0500
+Subject: [PATCH 18/56] metal: use the 16x64 MPP tile for GEMMs with N <= 64
+
+The controller-down GEMM (M=512, N=64) launches 32 threadgroups instead
+of 8 on a 40-core GPU. Same matmul descriptor, so results are identical.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.53% (SE
+0.06).
+
+Candidate: neon-003-mpp-gemm-ctrl-dn-tile
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index e6a1cb80d..1c94fb288 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1418,7 +1418,7 @@ struct InkMetalRunner {
+         mtl::Dispatch d;
+         d.barrier = barrier;
+         d.tg[0] = 128;
+-        if (M <= 16) {
++        if (M <= 16 || N <= 64) {
+             d.p = &p_mpp_mm_16_64;
+             d.grid[0] = (uint32_t)((N + 63) / 64);
+             d.grid[1] = (uint32_t)((M + 15) / 16);

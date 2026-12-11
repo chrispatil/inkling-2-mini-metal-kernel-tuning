@@ -1,0 +1,120 @@
+From 046a1a9224be47bcc5a235368d5d6e82860838ee Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 11:35:32 -0500
+Subject: [PATCH 05/56] metal: fuse K/V ShortConv, norm and cache store in
+ one-token decode
+
+One dispatch per head replaces three, removing a dispatch and a barrier
+per visit. Same per-channel arithmetic, history update and FP16 cast.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++0.97% (SE 0.07), decode (10k context) +0.82% (SE 0.11).
+
+Candidate: astra-005r2-fuse-sconv-kv-store
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 34 +++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 24 +++++++++++--
+ 2 files changed, 55 insertions(+), 3 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index ab592c3be..6fde12025 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -737,6 +737,40 @@ kernel void ink_qr_clip_tau(
+     }
+ }
+ 
++// Decode: each TG owns one K or V head, including its convolution history.
++kernel void ink_sconv_kv_store_m1(
++    device const float* kraw [[buffer(0)]], device const float* vraw [[buffer(1)]],
++    device const float* kw [[buffer(2)]], device const float* vw [[buffer(3)]],
++    device const float* kd [[buffer(4)]], device const float* vd [[buffer(5)]],
++    device float* khist [[buffer(6)]], device float* vhist [[buffer(7)]],
++    device half* kcache [[buffer(8)]], device half* vcache [[buffer(9)]],
++    device const int* slots [[buffer(10)]], device const int* positions [[buffer(11)]],
++    constant int& is_swa [[buffer(12)]], constant int& kv_stride [[buffer(13)]],
++    uint2 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float sh[4];
++    const bool is_v = tg.y != 0;
++    const int head = int(tg.x), c = head * INK_HD + int(tid);
++    constexpr int C = INK_NKV * INK_HD;
++    const int slot = slots[0], pos = positions[0];
++    device float* h = (is_v ? vhist : khist) + (size_t)slot * 3 * C + c;
++    const float h0 = h[0], h1 = h[C], h2 = h[2*C];
++    const float cur = (is_v ? vraw : kraw)[c];
++    const float4 sw = ((device const float4*)(is_v ? vw : kw))[c];
++    float acc = h0 * sw.x + h1 * sw.y + h2 * sw.z + cur * sw.w;
++    if (!is_swa) {
++        const float4 dt = ((device const float4*)(is_v ? vd : kd))[head];
++        acc += cur * dt.x + h2 * dt.y + h1 * dt.z + h0 * dt.w;
++    }
++    const float v = (cur + acc) * (is_swa ? 0.4472135954999579f : (1.0f / 3.0f));
++    h[0] = h1; h[C] = h2; h[2*C] = cur;
++    const float ss = ops_tg_sum(v * v, sh, tid, 128);
++    const float fac = is_v ? rsqrt(ss / float(INK_HD) + INK_RMS_EPS)
++                           : min(1.0f, 22.627416997969522f / (sqrt(ss) + 1e-6f));
++    const int kpos = is_swa ? (pos % kv_stride) : pos;
++    const size_t dst = ((size_t)slot * kv_stride + kpos) * C + c;
++    (is_v ? vcache : kcache)[dst] = half(v * fac);
++}
++
+ // K L2 clip + V parameterless RMSNorm + KV Cache Write (FP16)
+ // kv_cache_k, kv_cache_v: [max_slots, kv_stride, 8, 128] half
+ // grid (M, 8, 1), 128 threads
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index d33cbccab..7a848f271 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -147,6 +147,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_moe_gu_rco[6], p_moe_dn_rco[6];
+     uint8_t layer_rco_gu_mask[24]{}, layer_rco_dn_mask[24]{};
+     bool layer_all_rco_gu[24]{}, layer_all_rco_dn[24]{};
++    mtl::Pipeline p_sconv_kv_store_m1;
+     mtl::Pipeline p_kv_store_fp8, p_kv_store_pf_swa, p_kv_commit_pf_swa, p_kv_tree_commit_fp8;
+     mtl::Pipeline p_top128_part, p_top128_red;
+ 
+@@ -434,6 +435,7 @@ struct InkMetalRunner {
+         p_sconv4_tree_commit  = cx->pipeline(lib_ops, "ink_sconv4_tree_commit");
+         p_qr_clip_tau         = cx->pipeline(lib_ops, "ink_qr_clip_tau");
+         p_kv_store_f16        = cx->pipeline(lib_ops, "ink_kv_norm_store_f16");
++        p_sconv_kv_store_m1   = cx->pipeline(lib_ops, "ink_sconv_kv_store_m1");
+         p_kv_store_fp8        = cx->pipeline(lib_ops, "ink_kv_norm_store_fp8");
+         p_kv_store_pf_swa     = cx->pipeline(lib_ops, "ink_kv_norm_store_pf_swa_f16");
+         p_kv_commit_pf_swa    = cx->pipeline(lib_ops, "ink_kv_commit_pf_swa");
+@@ -1862,8 +1864,24 @@ struct InkMetalRunner {
+             const bool use_swa_pf_kv = (is_swa && use_mpp_attn && m5.active && m5.use_swa_intrachunk);
+             {
+                 int C_kv = 1024, has_dyn = is_swa ? 0 : 1, swa_i = is_swa ? 1 : 0;
+-                push_sconv(b_k_raw, sc_lbase + InkMetalModel::kSconvKOff, b_kd_taps, sc_hist_k[visit], sc_ring_k[visit], b_k, C_kv, has_dyn, true);
+-                push_sconv(b_v_raw, sc_lbase + InkMetalModel::kSconvVOff, b_vd_taps, sc_hist_v[visit], sc_ring_v[visit], b_v, C_kv, has_dyn, (!is_tree && n_active_slots == 1 && M >= 16 && !save_ring));
++                const bool fuse_kv = M == 1 && !is_tree && !save_ring && !kv_is_fp8;
++                if (fuse_kv) {
++                    mtl::Dispatch d;
++                    d.p = &p_sconv_kv_store_m1;
++                    d.grid[0] = (uint32_t)c.n_kv; d.grid[1] = 2; d.tg[0] = 128;
++                    d.args = {mtl::Arg::B(b_k_raw), mtl::Arg::B(b_v_raw),
++                              mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvKOff) * 4),
++                              mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvVOff) * 4),
++                              mtl::Arg::B(b_kd_taps), mtl::Arg::B(b_vd_taps),
++                              mtl::Arg::B(sc_hist_k[visit]), mtl::Arg::B(sc_hist_v[visit]),
++                              mtl::Arg::B(kv_k[visit]), mtl::Arg::B(kv_v[visit]),
++                              mtl::Arg::B(b_slot_ids), mtl::Arg::B(b_pos),
++                              mtl::Arg::V(swa_i), mtl::Arg::V(visit_kv_stride[visit])};
++                    ds.push_back(std::move(d));
++                } else {
++                    push_sconv(b_k_raw, sc_lbase + InkMetalModel::kSconvKOff, b_kd_taps, sc_hist_k[visit], sc_ring_k[visit], b_k, C_kv, has_dyn, true);
++                    push_sconv(b_v_raw, sc_lbase + InkMetalModel::kSconvVOff, b_vd_taps, sc_hist_v[visit], sc_ring_v[visit], b_v, C_kv, has_dyn, (!is_tree && n_active_slots == 1 && M >= 16 && !save_ring));
++                }
+ 
+                 mtl::Dispatch dqr;
+                 dqr.barrier = false;
+@@ -1891,7 +1909,7 @@ struct InkMetalRunner {
+                     dkv.args = {mtl::Arg::B(b_k), mtl::Arg::B(b_v),
+                                 mtl::Arg::B(b_pf_k_f16), mtl::Arg::B(b_pf_v_f16), mtl::Arg::V(kv8_i)};
+                     ds.push_back(std::move(dkv));
+-                } else {
++                } else if (!fuse_kv) {
+                     mtl::Dispatch dkv;
+                     dkv.barrier = true;
+                     dkv.p = kv_is_fp8 ? &p_kv_store_fp8 : &p_kv_store_f16;

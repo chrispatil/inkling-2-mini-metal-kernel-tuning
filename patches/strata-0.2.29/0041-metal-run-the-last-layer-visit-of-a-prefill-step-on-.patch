@@ -1,0 +1,415 @@
+From 60a69eb3c640f518e0952d11273d1415fd714759 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 1 Dec 2026 22:47:32 -0800
+Subject: [PATCH 41/56] metal: run the last layer visit of a prefill step on
+ its tail rows
+
+After the last layer visit of a multi-row prefill step only the final
+rows are read again. K/V, their ShortConv and the cache store still run
+for every row; Q, attention and output projection run for the last 6
+or 7 rows, MoE and final norm for the last 3 or 4. Not used when taps,
+more than 64 logit rows, candidate rows, FP8 K/V, the int8 trunk or an
+M5 Max mode need every row.
+Measured on Strata v0.2.21 (M3 Max, vs. the previous patch): prefill
+(10k) +3.18% (SE 1.01) on the SQ-20-T8-U6 pack, +2.25% (SE 0.06) on
+SQ-20.
+
+Candidate: neon-t8-001-last-visit-tail-trim
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_backend.mm   |   1 +
+ engine/src/inkling2/metal/ink_metal_runner.h  | 158 ++++++++++++------
+ 2 files changed, 104 insertions(+), 55 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_backend.mm b/engine/src/inkling2/metal/ink_metal_backend.mm
+index a1bdf3b9c..909db9dbe 100644
+--- a/engine/src/inkling2/metal/ink_metal_backend.mm
++++ b/engine/src/inkling2/metal/ink_metal_backend.mm
+@@ -519,6 +519,7 @@ bool forward_batch(const StepBatch& batch, float* logits_out, TapCapture* taps_o
+                     if (!runner_.forward_batch(st, logits_out, nullptr, err)) return false;
+                 } else {
+                     st.compute_logits = false;
++                    st.keep_all_h_norm = true;
+                     if (!runner_.forward_batch(st, nullptr, nullptr, err)) return false;
+                     runner_.unembed_selected_rows(want_rows, logits_out);
+                 }
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 7b9701cd4..2d5350ba1 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -82,7 +82,8 @@ struct InkBatchStep {
+     std::vector<int32_t> tok_ids;       // [M]
+     std::vector<uint8_t> is_img;        // [M] (optional, 1 = use img_embeds)
+     std::vector<float> img_embeds;      // [M * 2304] (when any is_img == 1)
+-    bool capture_taps = false;          // capture visits [5, 23, 41, 48] into DSpark context KV + f_rnn
++    bool capture_taps = false;          // capture visits [5, 23, 41, 48] into DSpark / DFlash 2 / host taps
++    bool keep_all_h_norm = false;       // caller reads all rows of b_h_norm after forward_batch (e.g. unembed_selected_rows)
+     bool compute_logits = true;         // compute final unembed + softcap(30.0)
+     int logits_last_only_idx = -1;      // >= 0 -> compute unembed ONLY for token index `logits_last_only_idx` (prefill speed!)
+     std::vector<int> logits_rows;       // non-empty (and logits_last_only_idx < 0) -> logits of exactly these batch rows (<= 64), compact in this order
+@@ -1611,6 +1612,7 @@ struct InkMetalRunner {
+         mtl::Dispatch msg_mix;
+         int msg_nb = 0, msg_nq = 0;
+ 
++        bool last_visit_trimmed = false;
+         auto run_visit = [&](int ip, int visit, int pass_idx, bool has_msgs) {
+             // Capture DSpark / DFlash 2 / host tap if visit in {5, 23, 41}
+             if (step.capture_taps) {
+@@ -1865,6 +1867,36 @@ struct InkMetalRunner {
+             }
+             const bool use_mpp_trunk_f16_path = (use_mpp && !use_mpp_trunk_i8 && use_mpp_trunk_f16 && M >= mpp_trunk_min_m);
+             const bool fuse_qrsg = (use_mpp_trunk_f16_path && use_mpp_attn);
++            // Shared MoE MPP thresholds (used both by the last-visit tail trim guard and the MoE sublayer below)
++            const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
++            const int mpp_moe_min_m = [&]() {
++                if (m5.active) {
++                    if (const char* e = std::getenv("STRATA_INK_M5MAX_MPP_MOE_MIN_M"); e && std::atoi(e) > 0) return std::atoi(e);
++                    return m5.mpp_moe_min_m;
++                }
++                return is_apple10 ? 10 : 16;
++            }();
++            const bool use_dbuf = (m5.active && m5.use_dbuf_moe && layer_has_gguf);
++            // Last-visit prefill tail trim (neon-t8-001): on visit 47 (global, MX8, non-block-boundary),
++            // keep full-M K/V + ShortConv + KV-store, trim Q/attention/wo_ud/MoE/final-norm to the exact
++            // trailing rows needed for 4-tap ShortConv histories and (when requested) final-row logits.
++            const bool want_last_only = (!step.compute_logits) || (step.logits_last_only_idx == M - 1);
++            const bool trim_last = (visit == c.n_visits - 1) &&
++                                   !m5.active && !use_mpp_trunk_i8 && !kv_is_fp8 && !use_dbuf &&
++                                   !step.capture_taps && !step.keep_all_h_norm && !cand_out &&
++                                   !is_tree && !save_ring && !has_msgs &&
++                                   (n_active_slots == 1) &&
++                                   want_last_only &&
++                                   use_mpp_trunk_f16_path && use_mpp_attn &&
++                                   !layer_has_gguf &&
++                                   (M >= mpp_moe_min_m) && (M >= 32) &&
++                                   (ip % c.block_size != 0);
++            if (trim_last) last_visit_trimmed = true;
++            const bool trim_need_out = step.compute_logits;
++            const int M_moe  = trim_last ? (trim_need_out ? 4 : 3) : M;
++            const int M_attn = trim_last ? (M_moe + 3) : M;
++            const int row0_attn = M - M_attn;
++            const int row0_moe  = M - M_moe;
+             if (use_mpp && use_mpp_trunk_i8) {
+                 const bool shared_qkv = (is_swa && !has_msgs);
+                 const int kv_rows = is_swa ? 1024 : 1056;
+@@ -1918,17 +1950,25 @@ struct InkMetalRunner {
+                 }
+             } else if (use_mpp_trunk_f16_path) {
+                 const bool shared_qkv = (is_swa && !has_msgs);
+-                const int n_in_floats = (shared_qkv ? 1 : 3) * M_stride;
+-                push_f32_to_f16(ds, mtl::Arg::B(b_in3, 0), mtl::Arg::B(b_mpp_x_f16, 0), n_in_floats, true);
+-                const mtl::Arg xq = mtl::Arg::B(b_mpp_x_f16, 0);
+-                const mtl::Arg xk = shared_qkv ? xq : mtl::Arg::B(b_mpp_x_f16, (size_t)M_stride * 2);
+-                const mtl::Arg xv = shared_qkv ? xq : mtl::Arg::B(b_mpp_x_f16, (size_t)2 * M_stride * 2);
++                mtl::Arg xq = mtl::Arg::B(b_mpp_x_f16, 0);
++                mtl::Arg xk = shared_qkv ? xq : mtl::Arg::B(b_mpp_x_f16, (size_t)M_stride * 2);
++                mtl::Arg xv = shared_qkv ? xq : mtl::Arg::B(b_mpp_x_f16, (size_t)2 * M_stride * 2);
++                if (trim_last && !shared_qkv) {
++                    push_f32_to_f16(ds, mtl::Arg::B(b_in3, (size_t)M_stride * 4),
++                                    mtl::Arg::B(b_mpp_x_f16, (size_t)M_stride * 2), 2 * M_stride, true);
++                    push_f32_to_f16(ds, mtl::Arg::B(b_in3, (size_t)row0_attn * D * 4),
++                                    mtl::Arg::B(b_mpp_x_f16, 0), M_attn * D, false);
++                } else {
++                    const int n_in_floats = (shared_qkv ? 1 : 3) * M_stride;
++                    push_f32_to_f16(ds, mtl::Arg::B(b_in3, 0), mtl::Arg::B(b_mpp_x_f16, 0), n_in_floats, true);
++                    if (trim_last && shared_qkv) xq = mtl::Arg::B(b_mpp_x_f16, (size_t)row0_attn * D * 2);
++                }
+ 
+                 const int kv_rows = is_swa ? 1024 : 1056;
+                 const size_t tmp_k_off = (size_t)M * 6552 * 4;
+                 const size_t tmp_v_off = (size_t)M * (6552 + 1056) * 4;
+                 // 3 CONCURRENT Metal 4 Neural Accelerator GEMMs (replaces 6-8 separate dispatches!)
+-                push_mpp_gemm(ds, mtl::Arg::B(w_qrsg_f16[ip]), xq, mtl::Arg::B(b_mpp_tmp_out, 0), M, 6552, D, 6552, true);
++                push_mpp_gemm(ds, mtl::Arg::B(w_qrsg_f16[ip]), xq, mtl::Arg::B(b_mpp_tmp_out, 0), M_attn, 6552, D, 6552, true);
+                 push_mpp_gemm(ds, mtl::Arg::B(w_k_f16[ip]), xk,
+                               is_swa ? mtl::Arg::B(b_k_raw) : mtl::Arg::B(b_mpp_tmp_out, tmp_k_off), M, kv_rows, D, kv_rows, false);
+                 push_mpp_gemm(ds, mtl::Arg::B(w_v_f16[ip]), xv,
+@@ -2021,9 +2061,9 @@ struct InkMetalRunner {
+             const size_t sc_lbase = (size_t)ip * InkMetalModel::kSconvLayerFloats;
+             const bool use_swa_pf_kv = (is_swa && use_mpp_attn && m5.active && m5.use_swa_intrachunk);
+             const bool use_pf_v2 = kv_is_fp8 || (m5.active && (m5.use_reg_relpos_pf || use_swa_pf_kv));
+-            const bool use_pf64 = (!use_pf_v2 && !is_swa && !kv_is_fp8 && !use_swa_pf_kv && M >= 64 &&
++            const bool use_pf64 = (!use_pf_v2 && !is_swa && !kv_is_fp8 && !use_swa_pf_kv && M_attn >= 64 &&
+                                    p_mpp_relpos_gqa_pf64.max_threads >= 256);
+-            const int mpp_attn_m_pad = use_pf64 ? ((M + 63) & ~63) : ((M + 31) & ~31);
++            const int mpp_attn_m_pad = use_pf64 ? ((M_attn + 63) & ~63) : ((M_attn + 31) & ~31);
+             {
+                 int C_kv = 1024, has_dyn = is_swa ? 0 : 1, swa_i = is_swa ? 1 : 0;
+                 const bool fuse_kv = M == 1 && !is_tree && !save_ring && !kv_is_fp8;
+@@ -2054,10 +2094,10 @@ struct InkMetalRunner {
+                     dqr.args = {mtl::Arg::B(b_mpp_tmp_out, 0),
+                                 mod->tw(p + ".attn.q_l2_clip.scale"),
+                                 mod->tw(p + ".attn.rel_l2_clip.scale"),
+-                                mtl::Arg::B(b_pos),
++                                mtl::Arg::B(b_pos, (size_t)row0_attn * 4),
+                                 mtl::Arg::B(b_mpp_qh), mtl::Arg::B(b_mpp_rh),
+                                 mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
+-                                mtl::Arg::V(M), mtl::Arg::V(mpp_attn_m_pad),
++                                mtl::Arg::V(M_attn), mtl::Arg::V(mpp_attn_m_pad),
+                                 mtl::Arg::V(swa_i), mtl::Arg::V(sc_q)};
+                     ds.push_back(std::move(dqr));
+                 } else {
+@@ -2138,7 +2178,7 @@ struct InkMetalRunner {
+                             mtl::Dispatch dp;
+                             dp.p = &p_mpp_prep_qr; dp.grid[0] = (uint32_t)M_pad; dp.grid[1] = 24; dp.tg[0] = 128;
+                             dp.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r), mtl::Arg::B(b_mpp_qh), mtl::Arg::B(b_mpp_rh),
+-                                       mtl::Arg::V(M), mtl::Arg::V(M_pad), mtl::Arg::V(sc)};
++                                       mtl::Arg::V(M_attn), mtl::Arg::V(M_pad), mtl::Arg::V(sc)};
+                             ds.push_back(std::move(dp));
+                         }
+                         if (use_pf_v2) {
+@@ -2181,10 +2221,10 @@ struct InkMetalRunner {
+                             }
+                         } else {
+                             InkMppAttnArgs ma{};
+-                            ma.M = M;
++                            ma.M = M_attn;
+                             ma.M_pad = M_pad;
+                             ma.slot = as_p[0];
+-                            ma.pos0 = step.pos[0];
++                            ma.pos0 = step.pos[row0_attn];
+                             ma.is_swa = is_swa ? 1 : 0;
+                             ma.swa_win = c.swa_win;
+                             ma.rel_extent = c.rel_extent;
+@@ -2264,8 +2304,8 @@ struct InkMetalRunner {
+                                mtl::Arg::B(b_attn_out), mtl::Arg::B(b_wo_raw), M, D, 3072, D, true);
+                 }
+             } else if (use_mpp && use_mpp_trunk_f16 && M >= mpp_trunk_min_m) {
+-                push_f32_to_f16(ds, mtl::Arg::B(b_attn_out), mtl::Arg::B(b_mpp_x_f16), M * 3072, true);
+-                push_mpp_gemm(ds, mtl::Arg::B(w_wo_f16[ip]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(b_wo_raw), M, D, 3072, D, true);
++                push_f32_to_f16(ds, mtl::Arg::B(b_attn_out), mtl::Arg::B(b_mpp_x_f16), M_attn * 3072, true);
++                push_mpp_gemm(ds, mtl::Arg::B(w_wo_f16[ip]), mtl::Arg::B(b_mpp_x_f16), mtl::Arg::B(b_wo_raw), M_attn, D, 3072, D, true);
+             } else {
+                 push_trunk_linear(ds, p + ".attn.wo_ud.weight", mtl::Arg::B(b_attn_out), mtl::Arg::B(b_wo_raw), M);
+             }
+@@ -2299,18 +2339,18 @@ struct InkMetalRunner {
+                 {
+                     mtl::Dispatch d1;
+                     d1.p = &p_sconv4_pf_res;
+-                    d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
++                    d1.grid[0] = (uint32_t)M_attn; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
+                     d1.args = {mtl::Arg::B(b_wo_raw), mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvAttnOff) * 4),
+-                               mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::B(b_cur),
++                               mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::B(b_cur, (size_t)row0_attn * D * 4),
+                                mtl::Arg::B(b_blocks, (size_t)(is_blk ? n_blocks : 0) * block_stride * 4),
+-                               mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
++                               mtl::Arg::V(s0), mtl::Arg::V(M_attn), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
+                     ds.push_back(std::move(d1));
+                 }
+                 {
+                     mtl::Dispatch d2;
+                     d2.p = &p_sconv4_pf_commit;
+                     d2.grid[0] = (uint32_t)((D + 255) / 256); d2.tg[0] = 256;
+-                    d2.args = {mtl::Arg::B(b_wo_raw), mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D)};
++                    d2.args = {mtl::Arg::B(b_wo_raw), mtl::Arg::B(sc_hist_attn[visit]), mtl::Arg::V(s0), mtl::Arg::V(M_attn), mtl::Arg::V(D)};
+                     ds.push_back(std::move(d2));
+                 }
+                 if (is_blk) ++n_blocks;
+@@ -2334,10 +2374,10 @@ struct InkMetalRunner {
+             if (!has_msgs) {
+                 // Fused attn_res_mix + mlp_norm (kills 24 barriers/tok!)
+                 mtl::Dispatch d;
+-                d.p = &p_attn_res_mix_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
++                d.p = &p_attn_res_mix_norm; d.grid[0] = (uint32_t)M_moe; d.tg[0] = 256;
+                 int nq = 1;
+                 mtl::Arg mnw = mod->tw(p + ".mlp_norm.weight");
+-                d.args = {mtl::Arg::B(b_blocks), mtl::Arg::B(b_cur),
++                d.args = {mtl::Arg::B(b_blocks, (size_t)row0_moe * D * 4), mtl::Arg::B(b_cur, (size_t)row0_moe * D * 4),
+                           mod->tw("model.llm.attn_res.mlp_queries." + std::to_string(ip)),
+                           mnw, mnw, mnw, mtl::Arg::B(b_mlp_in),
+                           mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride), mtl::Arg::V(nq)};
+@@ -2436,28 +2476,33 @@ struct InkMetalRunner {
+             }
+ 
+             // Router (exact FP32!) + Top-8 (+ fused M==1 moe_plan -> kills 48 barriers!) + MoE
+-            push_trunk_linear(ds, p + ".mlp.gate.weight", mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_r_logits), M, -1, true, true);
++            if (trim_last && M >= 64 && mod->man.get(p + ".mlp.gate.weight").fmt == FMT_F32) {
++                // Keep exact same ink_linear_f32_exact_mm K-reduction order as untrimmed M >= 64!
++                const auto& gti = mod->man.get(p + ".mlp.gate.weight");
++                const int gN = (int)gti.rows(), gK = (int)gti.cols();
++                mtl::Dispatch dg_r;
++                dg_r.p = &p_lin_f32_exact_mm;
++                dg_r.grid[0] = (uint32_t)((gN + 31) / 32);
++                dg_r.grid[1] = (uint32_t)((M_moe + 31) / 32);
++                dg_r.tg[0] = 128;
++                dg_r.args = {mod->tw(p + ".mlp.gate.weight"), mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_r_logits),
++                             mtl::Arg::V(gN), mtl::Arg::V(gK), mtl::Arg::V(M_moe)};
++                ds.push_back(std::move(dg_r));
++            } else {
++                push_trunk_linear(ds, p + ".mlp.gate.weight", mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_r_logits), M_moe, -1, true, true);
++            }
+             const size_t ex_off = (size_t)ip * c.n_experts * sizeof(InkExpertDev);
+-            const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
+-            const int mpp_moe_min_m = [&]() {
+-                if (m5.active) {
+-                    if (const char* e = std::getenv("STRATA_INK_M5MAX_MPP_MOE_MIN_M"); e && std::atoi(e) > 0) return std::atoi(e);
+-                    return m5.mpp_moe_min_m;
+-                }
+-                return is_apple10 ? 10 : 16;
+-            }();
+-            const bool use_dbuf = (m5.active && m5.use_dbuf_moe && layer_has_gguf);
+             const bool allow_gguf_mpp = use_dbuf && !m5.exact;
+             if (use_mpp && M >= mpp_moe_min_m && (!layer_has_gguf || allow_gguf_mpp)) {
+                 {
+                     mtl::Dispatch d;
+-                    d.p = &p_router_topk8; d.grid[0] = (uint32_t)M; d.tg[0] = 128;
++                    d.p = &p_router_topk8; d.grid[0] = (uint32_t)M_moe; d.tg[0] = 128;
+                     d.args = {mtl::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
+                               mtl::Arg::B(b_topk_idx), mtl::Arg::B(b_topk_w), mtl::Arg::V(c.route_scale)};
+                     ds.push_back(std::move(d));
+                 }
+-                const int P = M * c.top_k;
+-                const int allow_128 = (M >= 128) ? 1 : 0;
++                const int P = M_moe * c.top_k;
++                const int allow_128 = (M_moe >= 128) ? 1 : 0;
+                 const int allow_8   = (use_dbuf && m5.use_moe_tm8 && M < 64) ? 1 : 0;
+                 const int gu_ci = (layer_homog_gu[ip] == 15) ? 0 : (layer_homog_gu[ip] == 16) ? 1 : 2;
+                 const int dn_ci = (layer_homog_dn[ip] == 15) ? 0 : (layer_homog_dn[ip] == 16) ? 1 : 2;
+@@ -2488,8 +2533,9 @@ struct InkMetalRunner {
+                 }
+                 auto pick_gu = [&](int b4) -> mtl::Pipeline* { return use_dbuf ? &p_mpp_moe_gu_dbuf[gu_ci][b4 + 1] : &p_mpp_moe_gu_dir[gu_ci][b4]; };
+                 auto pick_dn = [&](int b4) -> mtl::Pipeline* { return use_dbuf ? &p_mpp_moe_dn_dbuf[dn_ci][b4 + 1] : &p_mpp_moe_dn_dir[dn_ci][b4]; };
++                const bool only_d8 = trim_last && M_moe <= 8;
+                 // All exact-binary tile buckets (128, 64, 32, 16, [8]) write disjoint rows of HS -> run 100% CONCURRENTLY!
+-                if (allow_128) {
++                if (!only_d8 && allow_128) {
+                     mtl::Dispatch d128;
+                     d128.p = pick_gu(3); d128.ind_off = 7 * sizeof(uint32_t); d128.tg[0] = 128; d128.indirect = &b_mpp_meta;
+                     d128.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+@@ -2497,7 +2543,7 @@ struct InkMetalRunner {
+                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d128));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d64;
+                     d64.barrier = !allow_128;
+                     d64.p = pick_gu(2); d64.ind_off = 10 * sizeof(uint32_t); d64.tg[0] = 128; d64.indirect = &b_mpp_meta;
+@@ -2506,7 +2552,7 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d64));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d32;
+                     d32.barrier = false;
+                     d32.p = pick_gu(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = use_dbuf ? 128 : 64; d32.indirect = &b_mpp_meta;
+@@ -2515,7 +2561,7 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d32));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d16;
+                     d16.barrier = false;
+                     d16.p = pick_gu(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = use_dbuf ? 128 : 64; d16.indirect = &b_mpp_meta;
+@@ -2526,7 +2572,7 @@ struct InkMetalRunner {
+                 }
+                 if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+-                    d8.barrier = false;
++                    d8.barrier = only_d8;
+                     d8.p = use_dbuf ? &p_mpp_moe_gu_dbuf[gu_ci][0] : &p_mpp_moe_gu_dir[gu_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = use_dbuf ? 128 : 64; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_xs), mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_tiles_8),
+@@ -2534,7 +2580,7 @@ struct InkMetalRunner {
+                     ds.push_back(std::move(d8));
+                 }
+                 // All w2 buckets (128, 64, 32, 16, [8]) write disjoint rows of YE -> run 100% CONCURRENTLY!
+-                if (allow_128) {
++                if (!only_d8 && allow_128) {
+                     mtl::Dispatch d128;
+                     d128.p = pick_dn(3); d128.ind_off = 7 * sizeof(uint32_t); d128.tg[0] = 128; d128.indirect = &b_mpp_meta;
+                     d128.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+@@ -2542,7 +2588,7 @@ struct InkMetalRunner {
+                                  mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d128));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d64;
+                     d64.barrier = !allow_128;
+                     d64.p = pick_dn(2); d64.ind_off = 10 * sizeof(uint32_t); d64.tg[0] = 128; d64.indirect = &b_mpp_meta;
+@@ -2551,7 +2597,7 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d64));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d32;
+                     d32.barrier = false;
+                     d32.p = pick_dn(1); d32.ind_off = 13 * sizeof(uint32_t); d32.tg[0] = use_dbuf ? 128 : 64; d32.indirect = &b_mpp_meta;
+@@ -2560,7 +2606,7 @@ struct InkMetalRunner {
+                                 mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
+                     ds.push_back(std::move(d32));
+                 }
+-                {
++                if (!only_d8) {
+                     mtl::Dispatch d16;
+                     d16.barrier = false;
+                     d16.p = pick_dn(0); d16.ind_off = 16 * sizeof(uint32_t); d16.tg[0] = use_dbuf ? 128 : 64; d16.indirect = &b_mpp_meta;
+@@ -2571,7 +2617,7 @@ struct InkMetalRunner {
+                 }
+                 if (allow_8 || !use_dbuf) {
+                     mtl::Dispatch d8;
+-                    d8.barrier = false;
++                    d8.barrier = only_d8;
+                     d8.p = use_dbuf ? &p_mpp_moe_dn_dbuf[dn_ci][0] : &p_mpp_moe_dn_dir[dn_ci][4]; d8.ind_off = 20 * sizeof(uint32_t); d8.tg[0] = use_dbuf ? 128 : 64; d8.indirect = &b_mpp_meta;
+                     d8.args = {mod->sec4_arg(0), mtl::Arg::B(mod->expert_dev_buf, ex_off),
+                                mtl::Arg::B(b_mpp_hs), mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_tiles_8),
+@@ -2580,7 +2626,7 @@ struct InkMetalRunner {
+                 }
+                 {
+                     mtl::Dispatch dc;
+-                    dc.p = &p_mpp_moe_combine; dc.grid[0] = (uint32_t)M; dc.grid[1] = 9; dc.tg[0] = 256;
++                    dc.p = &p_mpp_moe_combine; dc.grid[0] = (uint32_t)M_moe; dc.grid[1] = 9; dc.tg[0] = 256;
+                     dc.args = {mtl::Arg::B(b_mpp_ye), mtl::Arg::B(b_mpp_pair_pos),
+                                mtl::Arg::B(b_topk_w), mtl::Arg::B(b_moe_raw)};
+                     ds.push_back(std::move(dc));
+@@ -2596,20 +2642,20 @@ struct InkMetalRunner {
+                     ds.push_back(std::move(d));
+                 } else if (n_active_slots == 1 && M >= 16 && !save_ring) {
+                     int s0 = as_p[0], sb_i = 0;
+-                    {
++                    if (!trim_last || trim_need_out) {
+                         mtl::Dispatch d1;
+                         d1.p = &p_sconv4_pf_res;
+-                        d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
++                        d1.grid[0] = (uint32_t)M_moe; d1.grid[1] = (uint32_t)((D + 255) / 256); d1.tg[0] = 256;
+                         d1.args = {mtl::Arg::B(b_moe_raw), mtl::Arg::B(mod->static_sconv_buf, (sc_lbase + InkMetalModel::kSconvMlpOff) * 4),
+-                                   mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::B(b_cur), mtl::Arg::B(b_blocks),
+-                                   mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
++                                   mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::B(b_cur, (size_t)row0_moe * D * 4), mtl::Arg::B(b_blocks),
++                                   mtl::Arg::V(s0), mtl::Arg::V(M_moe), mtl::Arg::V(D), mtl::Arg::V(sb_i)};
+                         ds.push_back(std::move(d1));
+                     }
+                     {
+                         mtl::Dispatch d2;
+                         d2.p = &p_sconv4_pf_commit;
+                         d2.grid[0] = (uint32_t)((D + 255) / 256); d2.tg[0] = 256;
+-                        d2.args = {mtl::Arg::B(b_moe_raw), mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::V(s0), mtl::Arg::V(M), mtl::Arg::V(D)};
++                        d2.args = {mtl::Arg::B(b_moe_raw), mtl::Arg::B(sc_hist_mlp[visit]), mtl::Arg::V(s0), mtl::Arg::V(M_moe), mtl::Arg::V(D)};
+                         ds.push_back(std::move(d2));
+                     }
+                 } else {
+@@ -2864,13 +2910,15 @@ struct InkMetalRunner {
+         }
+ 
+         // 5. Fused Final Output Attention-Residual mix + model.llm.norm
+-        {
++        if (!last_visit_trimmed || step.compute_logits) {
++            const size_t row_off = last_visit_trimmed ? ((size_t)(M - 1) * D * 4) : 0ul;
++            const uint32_t n_rows = last_visit_trimmed ? 1u : (uint32_t)M;
+             mtl::Dispatch d;
+-            d.p = &p_attn_res_mix_norm; d.grid[0] = (uint32_t)M; d.tg[0] = 256;
++            d.p = &p_attn_res_mix_norm; d.grid[0] = n_rows; d.tg[0] = 256;
+             int nq = 1;
+             mtl::Arg fnw = mod->tw("model.llm.norm.weight");
+-            d.args = {mtl::Arg::B(b_blocks), mtl::Arg::B(b_cur),
+-                      mod->tw("model.llm.attn_res.output_query"), fnw, fnw, fnw, mtl::Arg::B(b_h_norm),
++            d.args = {mtl::Arg::B(b_blocks, row_off), mtl::Arg::B(b_cur, row_off),
++                      mod->tw("model.llm.attn_res.output_query"), fnw, fnw, fnw, mtl::Arg::B(b_h_norm, row_off),
+                       mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride), mtl::Arg::V(nq)};
+             push_depth_mix(d, n_blocks, nq, kMixAttn, false);
+         }

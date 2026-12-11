@@ -1,0 +1,360 @@
+From f07d7b22af843a3db1c0daaf9b5901a7846377c0 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 54/56] metal: save and copy pinned prompt checkpoints
+
+Keep a separate pinned snapshot of the ring and recurrent state. Copy
+intact global KV rows from the source slot. Refuse cross-slot copies
+when a drafter needs additional state.
+
+Advertise and allocate pinned checkpoints on Metal only when
+STRATA_INK_PREFIX_COPY is enabled. Exercise the snapshot helpers,
+including switch-off behavior, in the source-contract and switch tests.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_backend.h             |  16 +++
+ .../src/inkling2/metal/ink_metal_backend.mm   |  86 ++++++++++---
+ .../src/inkling2/test_metal_ckpt_contract.py  | 116 +++++++++++++++++-
+ .../src/inkling2/test_prefix_copy_switch.cpp  |  22 ++++
+ 4 files changed, 220 insertions(+), 20 deletions(-)
+ create mode 100644 engine/src/inkling2/test_prefix_copy_switch.cpp
+
+diff --git a/engine/src/inkling2/ink_backend.h b/engine/src/inkling2/ink_backend.h
+index 6687e0056..26cd3045c 100644
+--- a/engine/src/inkling2/ink_backend.h
++++ b/engine/src/inkling2/ink_backend.h
+@@ -26,6 +26,14 @@ inline bool dormant_dspark_allowed() {
+     return s == "dspark";
+ }
+ 
++// STRATA_INK_PREFIX_COPY: the cross-request reuse of pinned prefixes (own checkpoint of any size, copy between slots). One predicate for the serve loop, which applies the
++// reuse rules, and for a backend, which advertises pinned prefixes (shared_prefix=1) only when the loop will use them; flip the default here only.
++constexpr bool kPrefixCopyDefault = false;
++inline bool prefix_copy_enabled() {
++    const char* e = std::getenv("STRATA_INK_PREFIX_COPY");
++    return (e && *e) ? (e[0] != '0') : kPrefixCopyDefault;
++}
++
+ struct BackendOpts {
+     int max_ctx = 131072;    // 128K on every card (owner, 2026-12-02); the plan lowers it with a line when the card cannot hold it
+     int parallel = 1;            // 1..64 concurrent slots
+@@ -160,6 +168,14 @@ public:
+         (void)slot; (void)seq_len;
+         return false;
+     }
++    // Cross-slot copy of the shared-prefix state: makes slot `dst` hold what a cold read of the first `n` tokens leaves, taken from slot `src`'s shared checkpoint of exactly `n`
++    // tokens (global K/V rows [0, n) from src's live buffers; SWA rings and ShortConv from src's snapshot). On success the copy is also dst's own shared checkpoint and dst's
++    // prompt-end checkpoint is dropped. False, with dst untouched, when src == dst, a slot or `n` is out of range, src has no shared checkpoint of `n`, or the drafter keeps
++    // per-slot state. The caller guarantees src's global K/V prefix is intact and that no step is running.
++    virtual bool copy_shared_prefix(int src, int dst, int n) {
++        (void)src; (void)dst; (void)n;
++        return false;
++    }
+ 
+     // Returns true when the on-device DSpark drafter is initialized and ready to serve drafts (#6633).
+     virtual bool dspark_ready() const { return false; }
+diff --git a/engine/src/inkling2/metal/ink_metal_backend.mm b/engine/src/inkling2/metal/ink_metal_backend.mm
+index 64f8bf026..45c4ebb4b 100644
+--- a/engine/src/inkling2/metal/ink_metal_backend.mm
++++ b/engine/src/inkling2/metal/ink_metal_backend.mm
+@@ -10,6 +10,7 @@
+ #include <cstdio>
+ #include <cstring>
+ #include <memory>
++#include <new>
+ #include <numeric>
+ #include <string>
+ #include <vector>
+@@ -270,6 +271,7 @@ bool init(const InkModelFile& model, const BackendOpts& opts, std::string& err)
+         snaps_.resize((size_t)par);
+         frnn_snaps_.resize((size_t)par);
+         ckpts_.assign((size_t)par, PromptCkpt{});
++        shared_ckpts_.assign(prefix_copy_ ? (size_t)par : 0, PromptCkpt{});
+         slot_used_.assign((size_t)par, 0);
+         slot_beam_depth_.assign((size_t)par, runner_.is_apple10 ? 5 : 4);
+         slot_ema_gain_.assign((size_t)par, 1.15);
+@@ -359,12 +361,75 @@ void rollback_slot(int slot, int keep_len) override {
+         }
+     }
+ 
++    struct PromptCkpt {
++        bool valid = false;
++        int seq_len = 0;
++        ink_metal::InkMetalRunner::SlotSconvSnap sconv;
++        ink_metal::InkMetalDFlash2::RingSnap df2_ring;
++        std::vector<float> frnn;
++        std::vector<std::vector<uint8_t>> swa_k, swa_v;
++        std::vector<uint16_t> dsp_k[3], dsp_v[3];
++    };
++
+     bool save_prompt_checkpoint(int slot, int seq_len) override {
+-        if (slot < 0 || slot >= (int)ckpts_.size() || seq_len <= 0 || seq_len > runner_.max_ctx) return false;
++        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
++        return save_ckpt(ckpts_[slot], slot, seq_len);
++    }
++
++    bool restore_prompt_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
++        return restore_ckpt(ckpts_[slot], slot, seq_len);
++    }
++
++    // The shared-prefix checkpoint is a second PromptCkpt per slot with the prompt checkpoint's contents and rules; the two never overwrite each other.
++    // Without STRATA_INK_PREFIX_COPY the backend does what stock v0.2.29 Metal did: it does not advertise shared_prefix, so Control sends no pins, and it holds no shared checkpoint
++    // (shared_ckpts_ stays empty: every hook below fails its slot range check).
++    bool supports_shared_checkpoint() const override { return prefix_copy_; }
++
++    bool save_shared_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)shared_ckpts_.size()) return false;
++        return save_ckpt(shared_ckpts_[slot], slot, seq_len);
++    }
++
++    bool restore_shared_checkpoint(int slot, int seq_len) override {
++        if (slot < 0 || slot >= (int)shared_ckpts_.size()) return false;
++        return restore_ckpt(shared_ckpts_[slot], slot, seq_len);
++    }
++
++    // Everything is checked before the first write, so a false leaves dst as it was (only an out-of-memory while copying the snapshot also drops dst's own shared checkpoint).
++    // The source's global K/V rows [0, n) are read live (append-only, the caller keeps them intact); its rings and ShortConv come from its shared checkpoint, taken when its read passed n. A drafter keeps per-slot state this does not carry (DSpark's global
++    // layer, DFlash 2's offset), so it is refused.
++    bool copy_shared_prefix(int src, int dst, int n) override {
++        const int P = (int)shared_ckpts_.size();
++        if (src == dst || src < 0 || dst < 0 || src >= P || dst >= P) return false;
++        if (!slot_used_[src] || !slot_used_[dst]) return false;
++        if (runner_.use_dspark || runner_.use_dflash2) return false;
++        if (n <= 0 || n > runner_.max_ctx) return false;
++        const PromptCkpt& sk = shared_ckpts_[src];
++        if (!sk.valid || sk.seq_len != n) return false;
++        // The copy of the snapshot is the only step that can fail (memory) and it comes first; dst's own live K/V and ShortConv are not touched until it is in place.
++        PromptCkpt& dk = shared_ckpts_[dst];
++        try { dk = sk; } catch (const std::bad_alloc&) { dk.valid = false; return false; }
++        const auto& c = mod_.man.c;
++        const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
++        const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
++        for (int v = 0; v < c.n_visits; ++v) {
++            if (c.is_swa[c.phys_for_visit(v)]) continue;
++            const size_t stride = (size_t)runner_.visit_kv_stride[v];
++            const size_t nb = (size_t)n * row * eb;
++            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)dst * stride * row * eb, runner_.kv_k[v].as<uint8_t>() + (size_t)src * stride * row * eb, nb);
++            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)dst * stride * row * eb, runner_.kv_v[v].as<uint8_t>() + (size_t)src * stride * row * eb, nb);
++        }
++        restore_ckpt(dk, dst, n);
++        ckpts_[dst].valid = false;
++        return true;
++    }
++
++    bool save_ckpt(PromptCkpt& ck, int slot, int seq_len) {
++        if (seq_len <= 0 || seq_len > runner_.max_ctx) return false;
+         const auto& c = mod_.man.c;
+         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+         const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
+-        PromptCkpt& ck = ckpts_[slot];
+         ck.valid = false;
+         runner_.snapshot_slot(slot, ck.sconv);
+         ck.swa_k.resize((size_t)c.n_visits);
+@@ -402,9 +467,7 @@ bool save_prompt_checkpoint(int slot, int seq_len) override {
+         return true;
+     }
+ 
+-    bool restore_prompt_checkpoint(int slot, int seq_len) override {
+-        if (slot < 0 || slot >= (int)ckpts_.size()) return false;
+-        PromptCkpt& ck = ckpts_[slot];
++    bool restore_ckpt(const PromptCkpt& ck, int slot, int seq_len) {
+         if (!ck.valid || ck.seq_len != seq_len) return false;
+         const auto& c = mod_.man.c;
+         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+@@ -1202,19 +1265,12 @@ int dflash2_spec_step_greedy(int slot, int32_t anchor_tok, int anchor_pos, int m
+         return 1 + acc;
+     }
+ 
+-    struct PromptCkpt {
+-        bool valid = false;
+-        int seq_len = 0;
+-        ink_metal::InkMetalRunner::SlotSconvSnap sconv;
+-        ink_metal::InkMetalDFlash2::RingSnap df2_ring;
+-        std::vector<float> frnn;
+-        std::vector<std::vector<uint8_t>> swa_k, swa_v;
+-        std::vector<uint16_t> dsp_k[3], dsp_v[3];
+-    };
+     void drop_ckpt(int slot) {
+         if (slot >= 0 && slot < (int)ckpts_.size()) ckpts_[slot].valid = false;
++        if (slot >= 0 && slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;
+     }
+-    std::vector<PromptCkpt> ckpts_;
++    std::vector<PromptCkpt> ckpts_, shared_ckpts_;
++    const bool prefix_copy_ = ink2::prefix_copy_enabled();
+     mtl::Context cx_;
+     ink_metal::InkMetalModel mod_;
+     ink_metal::InkMetalRunner runner_;
+diff --git a/engine/src/inkling2/test_metal_ckpt_contract.py b/engine/src/inkling2/test_metal_ckpt_contract.py
+index 416315c69..1618431d1 100644
+--- a/engine/src/inkling2/test_metal_ckpt_contract.py
++++ b/engine/src/inkling2/test_metal_ckpt_contract.py
+@@ -14,14 +14,34 @@ HERE = os.path.dirname(os.path.abspath(__file__))
+ SRC = open(os.path.join(HERE, "metal", "ink_metal_backend.mm"), encoding="utf-8").read()
+ 
+ 
+-def body(name):
+-    m = re.search(r"bool %s\(int slot, int seq_len\) override \{" % name, SRC)
+-    assert m, "ink_metal_backend.mm has no override of %s: the Metal engine never reuses a chat's prompt" % name
++def block(src, head):
++    """Text between the braces of the first definition matching the regex `head` (which ends at the opening brace)."""
++    m = re.search(head, src)
++    assert m, "no definition matching %r" % head
+     depth, i = 1, m.end()
+     while depth:
+-        depth += {"{": 1, "}": -1}.get(SRC[i], 0)
++        depth += {"{": 1, "}": -1}.get(src[i], 0)
+         i += 1
+-    return SRC[m.end():i]
++    return src[m.end():i]
++
++
++def hook_text(src, name, ckpt):
++    """What the `name` override does for the checkpoint array `ckpt` ("ckpts_" or "shared_ckpts_").
++
++    The hooks only pick a checkpoint and delegate to save_ckpt / restore_ckpt, which the prompt and shared hooks share. The override must
++    pass that array's own entry (`ckpt[slot]`) to the helper; the text returned is the override plus that helper, so the checks below
++    still read the instructions that run when the hook is called.
++    """
++    over = block(src, r"bool %s\(int slot, int seq_len\) override \{" % name)
++    call = re.search(r"return (save_ckpt|restore_ckpt)\((\w+)\[slot\], slot, seq_len\);", over)
++    if call:
++        assert call.group(2) == ckpt, "%s passes %s[slot], not %s[slot]" % (name, call.group(2), ckpt)
++        over += block(src, r"bool %s\(.*?\) \{" % call.group(1))
++    return over
++
++
++def body(name):
++    return hook_text(SRC, name, "ckpts_")
+ 
+ 
+ class MetalPromptCheckpoint(unittest.TestCase):
+@@ -45,9 +65,95 @@ class MetalPromptCheckpoint(unittest.TestCase):
+                        "last_ver_slot_", "last_tree_slot_", "ck.seq_len != seq_len"):
+             self.assertIn(needle, r)
+ 
++    def test_the_shared_prefix_hooks_use_the_same_helpers_on_their_own_checkpoint(self):
++        self.assertIn("runner_.snapshot_slot(slot, ck.sconv)", hook_text(SRC, "save_shared_checkpoint", "shared_ckpts_"))
++        self.assertIn("runner_.restore_slot(slot, ck.sconv)", hook_text(SRC, "restore_shared_checkpoint", "shared_ckpts_"))
++
++    def test_pinned_prefixes_are_advertised_and_held_only_with_the_switch(self):
++        # stock Metal never advertised shared_prefix: a bare `return true` would make Control send pins that stock v0.2.29 Metal refused
++        self.assertEqual(switch_gated(SRC), [])
++
+     def test_a_reset_slot_has_no_checkpoint(self):
+         # alloc_slot / free_slot / reset_slot all drop it (the CPU backend does the same in reset_slot)
+         self.assertEqual(len(re.findall(r"drop_ckpt\(slot\);", SRC)), 3)
++        d = block(SRC, r"void drop_ckpt\(int slot\) \{")
++        self.assertIn("ckpts_[slot].valid = false", d)
++        self.assertIn("shared_ckpts_[slot].valid = false", d)
++
++
++def switch_gated(src):
++    """Problems with how the backend ties shared-prefix support to STRATA_INK_PREFIX_COPY (the predicate serve.h also uses); [] when none."""
++    bad = []
++    adv = block(src, r"bool supports_shared_checkpoint\(\) const override \{")
++    if "prefix_copy_" not in adv:
++        bad.append("supports_shared_checkpoint does not depend on the switch")
++    if not re.search(r"const bool prefix_copy_ = (ink2::)?prefix_copy_enabled\(\);", src):
++        bad.append("prefix_copy_ is not the shared predicate")
++    if not re.search(r"shared_ckpts_\.assign\(prefix_copy_ \? \(size_t\)par : 0,", src):
++        bad.append("shared checkpoints are allocated without the switch")
++    drop = block(src, r"void drop_ckpt\(int slot\) \{")
++    if "slot < (int)shared_ckpts_.size()" not in drop:
++        bad.append("drop_ckpt indexes the shared array without its own range check")
++    return bad
++
++
++class SwitchGate(unittest.TestCase):
++    """Negative controls for switch_gated, on the real source with one line changed."""
++
++    def test_the_real_source_is_clean(self):
++        self.assertEqual(switch_gated(SRC), [])
++
++    def test_unconditional_advert_is_found(self):
++        mut = SRC.replace("override { return prefix_copy_; }", "override { return true; }")
++        self.assertNotEqual(mut, SRC)
++        self.assertTrue(switch_gated(mut))
++
++    def test_unconditional_allocation_is_found(self):
++        mut = SRC.replace("assign(prefix_copy_ ? (size_t)par : 0,", "assign((size_t)par,")
++        self.assertNotEqual(mut, SRC)
++        self.assertTrue(switch_gated(mut))
++
++    def test_a_private_switch_is_found(self):
++        mut = SRC.replace("prefix_copy_enabled()", "getenv(\"STRATA_INK_PREFIX_COPY\") != nullptr")
++        self.assertNotEqual(mut, SRC)
++        self.assertTrue(switch_gated(mut))
++
++    def test_drop_ckpt_indexing_the_empty_array_is_found(self):
++        mut = SRC.replace("if (slot >= 0 && slot < (int)shared_ckpts_.size()) shared_ckpts_[slot].valid = false;", "")
++        self.assertNotEqual(mut, SRC)
++        self.assertTrue(switch_gated(mut))
++
++
++class HookResolution(unittest.TestCase):
++    """Negative controls for hook_text: a hook that only delegates counts when the helper does the work, and fails when it does not."""
++
++    HELPERS = """
++    bool save_ckpt(PromptCkpt& ck, int slot, int seq_len) { %s }
++    bool restore_ckpt(const PromptCkpt& ck, int slot, int seq_len) { %s }
++    """
++
++    def src(self, save_hook, save_helper="runner_.snapshot_slot(slot, ck.sconv); return true;", restore_helper="return true;"):
++        return ("bool save_prompt_checkpoint(int slot, int seq_len) override { %s }\n" % save_hook) + self.HELPERS % (save_helper, restore_helper)
++
++    def test_delegation_to_a_helper_that_saves_is_seen(self):
++        t = hook_text(self.src("return save_ckpt(ckpts_[slot], slot, seq_len);"), "save_prompt_checkpoint", "ckpts_")
++        self.assertIn("runner_.snapshot_slot(slot, ck.sconv)", t)
++
++    def test_delegation_to_a_helper_that_does_nothing_is_not_enough(self):
++        t = hook_text(self.src("return save_ckpt(ckpts_[slot], slot, seq_len);", save_helper="return true;"), "save_prompt_checkpoint", "ckpts_")
++        self.assertNotIn("runner_.snapshot_slot", t)
++
++    def test_a_prompt_hook_that_saves_into_the_shared_checkpoint_is_rejected(self):
++        with self.assertRaises(AssertionError):
++            hook_text(self.src("return save_ckpt(shared_ckpts_[slot], slot, seq_len);"), "save_prompt_checkpoint", "ckpts_")
++
++    def test_a_hook_that_is_missing_is_rejected(self):
++        with self.assertRaises(AssertionError):
++            hook_text(self.src("return false;"), "restore_prompt_checkpoint", "ckpts_")
++
++    def test_an_inline_hook_is_read_as_written(self):
++        t = hook_text(self.src("runner_.snapshot_slot(slot, ck.sconv); return true;"), "save_prompt_checkpoint", "ckpts_")
++        self.assertIn("runner_.snapshot_slot(slot, ck.sconv)", t)
+ 
+ 
+ class MetalBatchLogits(unittest.TestCase):
+diff --git a/engine/src/inkling2/test_prefix_copy_switch.cpp b/engine/src/inkling2/test_prefix_copy_switch.cpp
+new file mode 100644
+index 000000000..bceec9e4c
+--- /dev/null
++++ b/engine/src/inkling2/test_prefix_copy_switch.cpp
+@@ -0,0 +1,22 @@
++// CPU test of ink2::prefix_copy_enabled(), the one predicate behind STRATA_INK_PREFIX_COPY (serve loop and backends).
++//   clang++ -std=c++20 -O2 -I. -I../../include test_prefix_copy_switch.cpp -o test_prefix_copy_switch && ./test_prefix_copy_switch
++#include <cstdio>
++#include <cstdlib>
++
++#include "ink_backend.h"
++
++static int fails = 0;
++static void expect(const char* value, bool want) {
++    if (value) setenv("STRATA_INK_PREFIX_COPY", value, 1); else unsetenv("STRATA_INK_PREFIX_COPY");
++    const bool got = ink2::prefix_copy_enabled();
++    if (got != want) { std::fprintf(stderr, "STRATA_INK_PREFIX_COPY=%s: got %d, want %d\n", value ? value : "(unset)", got, want); ++fails; }
++}
++
++int main() {
++    expect(nullptr, ink2::kPrefixCopyDefault);
++    expect("", ink2::kPrefixCopyDefault);
++    expect("1", true);
++    expect("true", true);
++    expect("0", false);
++    return fails ? 1 : 0;
++}

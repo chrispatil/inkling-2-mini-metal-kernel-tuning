@@ -1,0 +1,29 @@
+From a48a145ea797c71cb3872531de1a30ff0555722d Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 49/56] metal: check thread capacity for invariant wide RMSNorm
+
+Reject the step if single-token decode selects the wide reduction but
+the row-indexed pipeline cannot dispatch 1,024 threads. Falling back to
+the narrow reduction would silently change the arithmetic.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 793a33b25..a33a95657 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1605,6 +1605,10 @@ struct InkMetalRunner {
+         const bool rms_wide_ok = p_rms_norm_wide_m1.max_threads >= 1024;
+         const bool rms_wide = (M == 1 && rms_wide_ok);
+         const bool rms_wide_rows = (verify_m1_match && M >= 2 && M <= 8 && rms_wide_ok);
++        if (rms_wide_rows && p_rms_norm_wide_rows.max_threads < 1024) {
++            err = "verify_m1_match: row-indexed wide RMSNorm needs 1024 threads";
++            return false;
++        }
+ 
+         auto push_copy = [&](const mtl::Arg& src, const mtl::Arg& dst, int n_floats) {
+             mtl::Dispatch d;

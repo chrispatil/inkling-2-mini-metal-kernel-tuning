@@ -1,0 +1,260 @@
+From 5c667748a5243f3f7623b1237457a0ed27a89670 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 52/56] serve: interleave bounded decode steps with prompt
+ reads
+
+Let a decoding request progress while another slot reads. Limit extra
+steps per read and optionally per decoder. Reserve the skipped decode
+rows on later reads to preserve the ordinary prompt chunk widths.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_decode_priority.h    | 77 ++++++++++++++++++++
+ engine/src/inkling2/ink_serve.h              | 40 +++++++++-
+ engine/src/inkling2/test_decode_priority.cpp | 68 +++++++++++++++++
+ 3 files changed, 184 insertions(+), 1 deletion(-)
+ create mode 100644 engine/src/inkling2/ink_decode_priority.h
+ create mode 100644 engine/src/inkling2/test_decode_priority.cpp
+
+diff --git a/engine/src/inkling2/ink_decode_priority.h b/engine/src/inkling2/ink_decode_priority.h
+new file mode 100644
+index 000000000..b7b5b70a2
+--- /dev/null
++++ b/engine/src/inkling2/ink_decode_priority.h
+@@ -0,0 +1,77 @@
++// Optional scheduling of decode-only steps between full prompt reads. Matching
++// prompt widths preserves paired arithmetic only on a split, invariant backend;
++// a backend using joint kernels may round differently on a decode-only step.
++#pragma once
++#include <algorithm>
++#include <charconv>
++#include <cstring>
++#include <cstdlib>
++#include <vector>
++
++namespace ink2 {
++struct DecodePriority {
++    static constexpr int max_k = 256;  // at least one read every 257 eligible steps
++    static int parse(const char* text) {
++        if (!text || !*text) return 0;
++        char* end = nullptr;
++        const long n = std::strtol(text, &end, 10);
++        return *end || n < 0 || n > max_k ? -1 : static_cast<int>(n);
++    }
++
++    // Unset means unlimited; an explicit zero permits no decode-only steps.
++    static constexpr int unlimited = -1, invalid = -2;
++    static int parse_max(const char* text) {
++        if (!text) return unlimited;
++        const char* end = text + std::strlen(text);
++        int n = 0;
++        auto result = std::from_chars(text, end, n);
++        return result.ec == std::errc() && result.ptr == end && n >= 0 ? n : invalid;
++    }
++
++    DecodePriority(int k, int slots, int limit = unlimited)
++        : interval(k), max_tokens(limit), ahead(k ? slots : 0), used(k && limit >= 0 ? slots : 0) {}
++    // A new occupant does not inherit another decoder's allowance. Other decoders
++    // keep theirs while a prompt remains unread, even across admissions/cancels.
++    void slot_change(int slot, bool reader_remains) {
++        reset_widths();
++        if (!reader_remains) std::fill(used.begin(), used.end(), 0);
++        else if (!used.empty()) used[slot] = 0;
++    }
++    void reset() {
++        reset_widths();
++        std::fill(used.begin(), used.end(), 0);
++    }
++
++    // Called only when enabled. Read first, then at most k decode-only steps.
++    int prompt_budget(int chunk, int ordinary_budget, int readers, const std::vector<int>& decoding) {
++        if (!readers) { reset(); return ordinary_budget; }
++        bool eligible = !decoding.empty();
++        for (int s : decoding) {
++            ++ahead[s];  // debt is repaid on reads, never discarded at the token limit
++            if (!used.empty()) {
++                // Count each decode row beside a reader, mixed or decode-only. The
++                // Mth row is eligible; row M+1 and later must accompany a read.
++                if (used[s] == max_tokens) eligible = false;
++                else ++used[s];
++            }
++        }
++        if (eligible && left > 0) { --left; return 0; }
++        left = decoding.empty() ? 0 : interval;
++
++        // Each real decode row normally accompanies one read. If a decoder finished
++        // early, reserve its row in the prompt budget for just those reads it got
++        // ahead of. Otherwise the reader changes chunk sizes earlier than at k=0.
++        int rows = 0;
++        for (auto& n : ahead) if (n > 0) { --n; ++rows; }
++        return rows ? std::max(chunk, readers + rows) - rows : ordinary_budget;
++    }
++private:
++    void reset_widths() {
++        left = 0;
++        std::fill(ahead.begin(), ahead.end(), 0);
++    }
++    int interval, max_tokens, left = 0;
++    std::vector<long long> ahead;
++    std::vector<int> used;
++};
++}  // namespace ink2
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index ddd7adeb9..b01817b3f 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -28,6 +28,7 @@
+ #include "ink_batch.h"
+ #include "ink_conv_disk.h"
+ #include "ink_gov.h"
++#include "ink_decode_priority.h"
+ #include "ink_manifest.h"
+ #include "ink_pic_reuse.h"
+ #include "ink_vision.h"
+@@ -561,6 +562,26 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+     bool cand_ok = !(std::getenv("STRATA_INK_NO_CAND") && std::getenv("STRATA_INK_NO_CAND")[0] == '1');
+     if (const char* e = std::getenv("STRATA_INK_PREFILL_CAP"); e && *e) prefill_cap = std::max(0, std::atoi(e));
+     else prefill_cap = backend.preferred_prefill_cap_with_decoders();   // 0 on every backend except one that opts in (HIP R9700 / Strix fast mode)
++    const char* priority_env = std::getenv("STRATA_INK_DECODE_PRIORITY");
++    const int priority_k = DecodePriority::parse(priority_env);
++    if (priority_k < 0 || (priority_k && prefill_cap > 0)) {
++        char msg[128];
++        std::snprintf(msg, sizeof(msg), "STRATA_INK_DECODE_PRIORITY must be 0..%d; positive priority requires STRATA_INK_PREFILL_CAP=0", DecodePriority::max_k);
++        std::fprintf(stderr, "[ink-serve] %s\n", msg);
++        proto("ERR %s", msg);
++        return 1;
++    }
++    if (priority_env) std::fprintf(stderr, "[ink-serve] decode priority k=%d\n", priority_k);
++    const char* max_env = std::getenv("STRATA_INK_DECODE_PRIORITY_MAX");
++    const int priority_max = DecodePriority::parse_max(max_env);
++    if (priority_max == DecodePriority::invalid) {
++        const char* msg = "STRATA_INK_DECODE_PRIORITY_MAX must be a nonnegative integer";
++        std::fprintf(stderr, "[ink-serve] %s\n", msg);
++        proto("ERR %s", msg);
++        return 1;
++    }
++    if (max_env) std::fprintf(stderr, "[ink-serve] decode priority max=%d\n", priority_max);
++    DecodePriority priority(priority_k, P, priority_max);
+     // STRATA_INK_PREFILL_MIN_SLOT=N: with many prompts queued at once, read at least N prompt tokens of a slot per step (oldest first) instead of
+     // splitting the step's budget over all of them (default: the backend's own number, 0 on every backend except CUDA; 0 = the old split).
+     int min_slot_chunk = backend.min_prefill_tokens_per_slot();
+@@ -807,7 +828,15 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         rq.active = false;
+     };
+ 
++    auto priority_slot_change = [&](int slot) {
++        if (!priority_k) return;
++        const bool reader_remains = priority_max >= 0 && std::any_of(reqs.begin(), reqs.end(), [&](const ActiveReq& rq) {
++            return rq.slot != slot && rq.active && !rq.cancelled && rq.prefill_pos < rq.prompt_len;
++        });
++        priority.slot_change(slot, reader_remains);
++    };
+     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
++        priority_slot_change(pg.slot);
+         rq.active = true;
+         rq.is_solo = (pg.cmd == "GEN");
+         rq.is_ext_gen = (pg.cmd == "GENERATE");
+@@ -1187,7 +1216,10 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+ 
+         // Handle cancellations immediately
+         for (auto& rq : reqs) {
+-            if (rq.active && rq.cancelled) finish_req(rq, "cancel");
++            if (rq.active && rq.cancelled) {
++                priority_slot_change(rq.slot);
++                finish_req(rq, "cancel");
++            }
+         }
+ 
+         // Count active slots
+@@ -1490,6 +1522,12 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         // that chunk, so the decoding slots keep their cadence while a long prompt is read (a 2048-token chunk was ~0.5 s per decode token).
+         if (prefill_cap > 0 && !logit_slots.empty()) token_budget = std::min(token_budget, prefill_cap);
+ 
++        if (priority_k && !c64_prefill_first) {
++            int readers = 0;
++            for (const auto& rq : reqs) readers += rq.active && rq.prefill_pos < rq.prompt_len;
++            token_budget = priority.prompt_budget(chunk_sz, token_budget, readers, logit_slots);
++        }
++
+         // Then fill remaining budget with chunked-prefill tokens across prefilling slots (round-robin!)
+         if (token_budget > 0) {
+             std::vector<int> pf_slots;
+diff --git a/engine/src/inkling2/test_decode_priority.cpp b/engine/src/inkling2/test_decode_priority.cpp
+new file mode 100644
+index 000000000..f82e99b26
+--- /dev/null
++++ b/engine/src/inkling2/test_decode_priority.cpp
+@@ -0,0 +1,68 @@
++// CPU only: verify the ordered read widths, not just the total number of rows.
++#include "ink_decode_priority.h"
++#include <cassert>
++using ink2::DecodePriority;
++
++static void check_limit() {
++    assert(DecodePriority::parse_max(nullptr) == DecodePriority::unlimited);
++    assert(DecodePriority::parse_max("0") == 0 && DecodePriority::parse_max("512") == 512);
++    for (auto bad : {"", "-1", "12x", "9999999999999999999"}) assert(DecodePriority::parse_max(bad) == DecodePriority::invalid);
++    for (int m : {0, 1, 2, 8, 37, 512}) {
++        DecodePriority p(36, 2, m);
++        int reads = 0;
++        for (int row = 1; row <= 600; ++row) {
++            const int budget = p.prompt_budget(512, 511, 1, {0});
++            const bool skip = row <= m && (row - 1) % 37 != 0;
++            assert(budget == (skip ? 0 : 511));
++            reads += !skip;
++        }
++        // Reaching the cap must not forgive rows borrowed before it.
++        for (; reads < 600; ++reads) assert(p.prompt_budget(512, 512, 1, {}) == 511);
++        assert(p.prompt_budget(512, 512, 1, {}) == 512);
++    }
++    DecodePriority p(36, 4, 2);
++    assert(p.prompt_budget(512, 511, 2, {0}) == 511);
++    assert(p.prompt_budget(512, 511, 2, {0}) == 0);
++    p.slot_change(3, true);  // unrelated admission while a reader remains
++    assert(p.prompt_budget(512, 510, 1, {0, 1}) == 510);
++    assert(p.prompt_budget(512, 510, 1, {0, 1}) == 510);  // exhausted decoder vetoes the skip
++    p.slot_change(0, false);  // empty phase, even if no reader-free iteration ran
++    assert(p.prompt_budget(512, 511, 1, {1}) == 511);
++    assert(p.prompt_budget(512, 511, 1, {1}) == 0);
++}
++
++int main() {
++    check_limit();
++    assert(!DecodePriority::parse(nullptr) && !DecodePriority::parse("0"));
++    assert(DecodePriority::parse("36") == 36);
++    for (auto s : {"-1", "10x", "257", "99999999999999999999999"}) assert(DecodePriority::parse(s) < 0);
++    for (int k : {1, 10, 36, DecodePriority::max_k}) {
++        DecodePriority p(k, 3);
++        // Two readers can share a step before one finishes prefill and starts decoding.
++        assert(p.prompt_budget(512, 512, 2, {}) == 512);
++        assert(p.prompt_budget(512, 511, 1, {0}) == 511);
++        p.reset();
++        int read = 0, gap = 0, a = 77, b = 24;
++        // Two decoders of unequal lengths and one reader, including a backend
++        // that uses a larger macro chunk when the reader is alone.
++        while (read < 100) {
++            std::vector<int> decode;
++            if (a) { --a; decode.push_back(0); }
++            if (b) { --b; decode.push_back(1); }
++            const int ordinary = decode.empty() ? 1024 : 512 - int(decode.size());
++            const int rows = p.prompt_budget(512, ordinary, 1, decode);
++            if (!rows) { ++gap; assert(gap <= k); continue; }
++            if (read && !decode.empty()) assert(gap == k);
++            gap = 0;
++            assert(rows == (read < 24 ? 510 : read < 77 ? 511 : 1024));
++            ++read;
++        }
++        assert(p.prompt_budget(512, 511, 1, {1}) == 511);
++        assert(p.prompt_budget(512, 511, 1, {1}) == 0);
++        p.reset();  // a new admission or cancellation must not inherit the countdown
++        assert(p.prompt_budget(512, 1024, 1, {}) == 1024);
++        assert(p.prompt_budget(512, 511, 1, {1}) == 511);
++        assert(p.prompt_budget(512, 511, 0, {1}) == 511);
++        assert(p.prompt_budget(512, 511, 1, {1}) == 511);
++    }
++}

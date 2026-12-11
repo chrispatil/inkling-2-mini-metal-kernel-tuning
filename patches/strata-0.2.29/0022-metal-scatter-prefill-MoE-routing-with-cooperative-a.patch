@@ -1,0 +1,48 @@
+From 2344c5d7697f6123d183db9dc6d45a3c90f6a1ce Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 06:23:20 -0500
+Subject: [PATCH 22/56] metal: scatter prefill MoE routing with cooperative
+ atomics
+
+One cooperative pass replaces a serial 128 x P scan per thread, and only
+the padded tail is cleared. Rows are independent and the combine order
+is unchanged.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +1.81% (SE
+0.46).
+
+Candidate: neon-012-mpp-plan-parallel-scatter
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 18 +++++++++---------
+ 1 file changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index a7d24c8de..013f0ecdd 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -525,15 +525,15 @@ kernel void ink_mpp_moe_plan(
+         cur_r += 8; rem_c -= v;
+     }
+ 
+-    for (int r = 0; r < rows; ++r) srt_pair[roff + r] = -1;
+-    if (c > 0) {
+-        int k = 0;
+-        for (int i = 0; i < P; ++i) {
+-            if (topk_idx[i] == int(e)) {
+-                const int row = roff + k++;
+-                srt_pair[row] = i;
+-                pair_pos[i] = row;
+-            }
++    for (int r = c; r < rows; ++r) srt_pair[roff + r] = -1;
++    atomic_store_explicit(&count[e], uint(roff), memory_order_relaxed);
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    for (int i = int(e); i < P; i += 128) {
++        const uint id = uint(topk_idx[i]);
++        if (id < 128u) {
++            const int row = int(atomic_fetch_add_explicit(&count[id], 1u, memory_order_relaxed));
++            srt_pair[row] = i;
++            pair_pos[i] = row;
+         }
+     }
+     if (e == 127) {

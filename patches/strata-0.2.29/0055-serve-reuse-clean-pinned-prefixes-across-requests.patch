@@ -1,0 +1,1418 @@
+From 88abd256c689389cb0588814978fb5fce5506b01 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 07:45:37 -0800
+Subject: [PATCH 55/56] serve: reuse clean pinned prefixes across requests
+
+Reuse aligned, full-chunk checkpoints at admission or on the first
+selected read. Keep the matched prefix when the requested pin grows.
+Require an explicit pin for relaxed matches and cross-slot copies.
+
+Preserve stock selection with prefix copying disabled. When enabled,
+rank usable prefixes by length, preferring local state, GPU copy,
+parked RAM, then disk on ties. Refuse to copy picture rows. Preserve a
+displaced conversation and retry remaining candidates on failure.
+Exercise these cases in the native scheduler with a CPU mock.
+
+Written-by: GPT-6.2 Astra (OpenAI)
+Designed-by: Claude Opus 5.5 (Anthropic)
+Reviewed-by: Claude Opus 5.5 (Anthropic)
+Plan-reviewed-by: Gemini 4 Neon (Google)
+GPU-tested-by: GPT-6.1 Terra (OpenAI)
+---
+ engine/src/inkling2/ink_prefix_mock.cpp       |  83 +-
+ engine/src/inkling2/ink_serve.h               | 250 +++--
+ .../src/inkling2/test_shared_prefix_copy.py   | 886 ++++++++++++++++++
+ 3 files changed, 1149 insertions(+), 70 deletions(-)
+ create mode 100644 engine/src/inkling2/test_shared_prefix_copy.py
+
+diff --git a/engine/src/inkling2/ink_prefix_mock.cpp b/engine/src/inkling2/ink_prefix_mock.cpp
+index 08d1e86e5..5d952bee5 100644
+--- a/engine/src/inkling2/ink_prefix_mock.cpp
++++ b/engine/src/inkling2/ink_prefix_mock.cpp
+@@ -6,18 +6,33 @@
+ 
+ namespace {
+ void require(bool ok) { if (!ok) std::abort(); }
++constexpr int kChunk = 64;   // cfg.bopts.chunk in main()
++int env_int(const char* name, int fallback) {
++    const char* v = std::getenv(name);
++    return v && *v ? std::atoi(v) : fallback;
++}
++// A slot's state is "clean" when it equals what a cold read of its tokens leaves: it only ever saw full kChunk-row steps, alone in the step,
++// starting at a multiple of kChunk (or was restored from a clean checkpoint).  A decode step, a short or shared step, or a restore from the
++// prompt-end checkpoint makes it unclean.  INK_TEST_SHAPE=1 makes the recurrent state depend on each step's shape, so an unclean state really
++// differs from a cold one (off: the state ignores step shapes, as the tests of upstream's exact-size pin need).
+ class MockBackend final : public ink2::InkBackend {
+-    struct Checkpoint { std::vector<int64_t> prefix; uint64_t recurrent = 0; };
+-    std::vector<int64_t> global[2];   // a token id, or for a picture row 1<<40 | a hash of its embedding row (so a restore after a DIFFERENT picture is caught)
++    struct Checkpoint { std::vector<int64_t> prefix; uint64_t recurrent = 0; bool clean = false; };
++    const bool shape_ = env_int("INK_TEST_SHAPE", 0) != 0;
++    const int step_us_ = env_int("INK_TEST_STEP_US", 0);
++    const int slots_ = env_int("INK_TEST_PARALLEL", 2);
++    // a token id, or for a picture row 1<<40 | a hash of its embedding row (so a restore after a DIFFERENT picture is caught)
++    std::vector<std::vector<int64_t>> global = std::vector<std::vector<int64_t>>(slots_);
+     int hidden = 8;
+-    uint64_t recurrent[2] = {};
+-    int position[2] = {};
+-    Checkpoint prompt[2], shared[2];
++    std::vector<uint64_t> recurrent = std::vector<uint64_t>(slots_);
++    std::vector<int> position = std::vector<int>(slots_);
++    std::vector<char> clean = std::vector<char>(slots_, 1);
++    std::vector<Checkpoint> prompt = std::vector<Checkpoint>(slots_), shared = std::vector<Checkpoint>(slots_);
+     bool save(int s, int n, Checkpoint& ck) {
+         require(position[s] == n);
+         if (std::getenv("INK_TEST_NO_CHECKPOINT")) return false;
+         ck.prefix.assign(global[s].begin(), global[s].begin() + n);
+         ck.recurrent = recurrent[s];
++        ck.clean = clean[s];
+         return true;
+     }
+     bool restore(int s, int n, const Checkpoint& ck) {
+@@ -27,8 +42,15 @@ class MockBackend final : public ink2::InkBackend {
+         require(std::equal(ck.prefix.begin(), ck.prefix.end(), global[s].begin()));
+         position[s] = n;
+         recurrent[s] = ck.recurrent;
++        clean[s] = ck.clean;
+         return true;
+     }
++    // what attention would read: every global row up to and including `end`
++    uint64_t kv_hash(int s, int end) const {
++        uint64_t h = 1469598103934665603ull;
++        for (int i = 0; i <= end; ++i) h = (h ^ static_cast<uint64_t>(global[s][i])) * 1099511628211ull;
++        return h;
++    }
+     // what a real backend's teardown does to the stack below main (CUDA / driver calls, free lists): it reuses the frames the serve loop had
+ #if defined(_MSC_VER)
+     __declspec(noinline)
+@@ -57,15 +79,19 @@ public:
+     bool init(const ink2::InkModelFile& m, const ink2::BackendOpts&, std::string&) override { hidden = m.m.c.hidden; return true; }
+     bool alloc_slot(int s, int, ink2::KvDtype, std::string&) override { reset_slot(s); return true; }
+     void free_slot(int s) override { reset_slot(s); }
+-    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; prompt[s] = {}; shared[s] = {}; }
++    void reset_slot(int s) override { global[s].clear(); recurrent[s] = 0; position[s] = 0; clean[s] = 1; prompt[s] = {}; shared[s] = {}; }
+     void snapshot_slot(int) override {}
+     void rollback_slot(int, int) override { std::abort(); }
+     bool selfcheck(std::string&) override { return true; }
+     bool save_prompt_checkpoint(int s, int n) override { return save(s, n, prompt[s]); }
+-    bool restore_prompt_checkpoint(int s, int n) override { return restore(s, n, prompt[s]); }
++    bool restore_prompt_checkpoint(int s, int n) override {
++        if (!restore(s, n, prompt[s])) return false;
++        clean[s] = 0;   // a conversation checkpoint was read in whatever steps the request had
++        return true;
++    }
+     bool supports_shared_checkpoint() const override { return !std::getenv("INK_TEST_NO_CHECKPOINT"); }
+     bool save_shared_checkpoint(int s, int n) override { return save(s, n, shared[s]); }
+-    bool restore_shared_checkpoint(int s, int n) override { return restore(s, n, shared[s]); }
++    bool restore_shared_checkpoint(int s, int n) override { return !env_int("INK_TEST_RESTORE_SHARED_FAILS", 0) && restore(s, n, shared[s]); }   // =1: the backend refuses (state untouched)
+     // the picture reader of the test: rows = the grid, every value a function of the pixels (so two pictures differ, the same picture gives the same rows);
+     // one line per call into INK_TEST_ENCODE_LOG (the test counts them: a picture served from the cache does not come here)
+     bool encode_image(const ink2::ImageRec& img, std::vector<float>& out, std::string&) override {
+@@ -127,10 +153,45 @@ public:
+         prompt[s] = p->ck;
+         position[s] = n;
+         recurrent[s] = p->ck.recurrent;
++        clean[s] = 0;   // like a prompt-end checkpoint: read in whatever steps the request had
++        return true;
++    }
++    // Cross-slot copy of src's pinned checkpoint.  False for arguments no state could satisfy; the serve loop must gate everything else
++    // (the tokens, an overwritten source, an unclean source), so those abort here.
++    // INK_TEST_COPY_FAILS=1: the copy fails and dst is untouched; =2: it fails and dst's own pinned checkpoint is gone (the live K/V stays), both within the contract of copy_shared_prefix.
++    bool copy_shared_prefix(int src, int dst, int n) override {
++        if (src == dst || src < 0 || dst < 0 || src >= slots_ || dst >= slots_ || n <= 0) return false;
++        const Checkpoint& ck = shared[src];
++        require(!ck.prefix.empty());   // the serve loop must not name a source whose pinned checkpoint the backend no longer holds
++        if (static_cast<int>(ck.prefix.size()) != n) return false;
++        require(global[src].size() >= ck.prefix.size());
++        require(std::equal(ck.prefix.begin(), ck.prefix.end(), global[src].begin()));
++        require(ck.clean);
++        if (const int fail = env_int("INK_TEST_COPY_FAILS", 0)) {
++            if (fail == 2) shared[dst] = {};   // the failure also spoiled dst's own pinned checkpoint; its live K/V is untouched
++            return false;
++        }
++        global[dst].assign(ck.prefix.begin(), ck.prefix.end());
++        position[dst] = n;
++        recurrent[dst] = ck.recurrent;
++        clean[dst] = ck.clean;
++        shared[dst] = ck;
++        prompt[dst] = {};
+         return true;
+     }
+     bool forward_batch(const ink2::StepBatch& b, float* logits, ink2::TapCapture*, std::string&) override {
+         int row = 0;
++        if (step_us_ > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us_));
++        std::vector<int> rows(slots_), first(slots_, -1);
++        for (int i = 0; i < b.n_tokens; ++i) {
++            ++rows[b.slot_ids[i]];
++            if (first[b.slot_ids[i]] < 0) first[b.slot_ids[i]] = b.pos[i];
++        }
++        for (int s = 0; s < slots_; ++s) {
++            if (!rows[s]) continue;
++            if (rows[s] != kChunk || b.n_tokens != kChunk || first[s] % kChunk) clean[s] = 0;
++            if (shape_) recurrent[s] = recurrent[s] * 0x9E3779B97F4A7C15ull + static_cast<uint64_t>(rows[s]) * 65536 + (b.n_tokens - rows[s]) + 1;
++        }
+         for (int i = 0; i < b.n_tokens; ++i) {
+             int s = b.slot_ids[i], p = b.pos[i];
+             require(position[s] == p);
+@@ -147,7 +208,7 @@ public:
+             ++position[s];
+             if (b.want_logits[i]) {
+                 std::fill(logits + row * 64, logits + (row + 1) * 64, -10.0f);
+-                logits[row * 64 + 1 + recurrent[s] % 62] = 10.0f;
++                logits[row * 64 + 1 + (recurrent[s] + kv_hash(s, p)) % 62] = 10.0f;
+                 ++row;
+             }
+         }
+@@ -161,8 +222,8 @@ int main() {
+     model.m.c.eos_token_id = 63;
+     model.m.c.eot_token_id = 63;
+     ink2::ServeConfig cfg;
+-    cfg.bopts.parallel = 2;
+-    cfg.bopts.chunk = 64;
++    cfg.bopts.parallel = env_int("INK_TEST_PARALLEL", 2);
++    cfg.bopts.chunk = kChunk;
+     cfg.bopts.max_ctx = 32768;
+     cfg.draft_mode = "off";
+     if (const char* t = std::getenv("INK_TEST_TAIL_ROLE")) cfg.tail_role_token = std::atoll(t);   // --tail-role-token
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index e14cf1586..c61362413 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -494,6 +494,12 @@ struct ActiveReq {
+     std::vector<int32_t> shared_prefix;
+     int pin = 0;
+     bool shared_pending = false;
++    // Clean: the state equals a cold read of those tokens (aligned full single-slot chunks from 0, or copied from a clean one). Only a clean pinned
++    // checkpoint is matched beyond its own pin or copied to another slot. shared_clean belongs to shared_prefix; read_clean tracks this request's reads.
++    bool shared_clean = false;
++    bool read_clean = false;
++    bool read_started = false;                // the request has been selected to read at least once (the late copy is tried only then)
++    bool own_parked = false;                  // the slot's own conversation was parked for this request already (a copy over it, at admission or late, does not park it again)
+     bool ckpt_pending = false;                // true while prefilling up to ckpt_at to save the prompt checkpoint
+     int ckpt_at = 0;                          // where that checkpoint is taken: prompt_len - 1, or one token before the trailing level turn (--tail-role-token)
+     double t_start = 0.0;
+@@ -603,6 +609,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+     constexpr bool kPicReuseDefault = true;
+     const char* pic_reuse_env = std::getenv("STRATA_INK_PIC_REUSE");
+     const bool pic_reuse = (pic_reuse_env && *pic_reuse_env) ? (pic_reuse_env[0] != '0') : kPicReuseDefault;
++    // STRATA_INK_PREFIX_COPY=1: pinned prefixes are reused beyond the v0.2.29 rules, for a text request with a positive pin only: the slot's own clean pinned checkpoint of any size, another
++    // slot's clean pinned checkpoint copied (admission, or the first step in which the request is read), all ranked with the parked conversations by the longest usable prefix.
++    // Default off (kPrefixCopyDefault): then every request takes exactly the v0.2.29 path.
++    const bool prefix_copy = prefix_copy_enabled();
++    if (prefix_copy) std::fprintf(stderr, "[ink-serve] prefix copy on (STRATA_INK_PREFIX_COPY)\n");
+     PicCache pic_cache(256ull << 20);
+     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
+     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
+@@ -844,6 +855,57 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         });
+         priority.slot_change(slot, reader_remains);
+     };
++    const std::vector<PicSpan> no_pics;
++    // The slot, other than dst, whose clean pinned checkpoint is the longest one (above `above` tokens, fewer than the prompt) that starts `ids`; -1 if none.
++    auto find_prefix_source = [&](int dst, const std::vector<int32_t>& ids, const std::vector<PicSpan>& pics, int above, int& n_out) -> int {
++        if (!backend.supports_shared_checkpoint()) return -1;
++        int best = -1;
++        for (int s = 0; s < P; ++s) {
++            const auto& sp = reqs[s].shared_prefix;
++            const int n = static_cast<int>(sp.size());
++            if (s == dst || !reqs[s].shared_clean || n <= above || n >= static_cast<int>(ids.size())) continue;
++            if (!std::equal(sp.begin(), sp.end(), ids.begin()) || !pics_match(no_pics, n, pics)) continue;   // a pinned checkpoint covers text only
++            best = s;
++            above = n_out = n;
++        }
++        return best;
++    };
++    auto copy_prefix = [&](int src, int dst, int n) -> bool {
++        const double t0 = now_s();
++        if (!backend.copy_shared_prefix(src, dst, n)) return false;
++        std::fprintf(stderr, "[ink-serve] prefix copy slot=%d from=%d n=%d ms=%.1f clean=%d\n", dst, src, n, (now_s() - t0) * 1000.0, reqs[src].shared_clean ? 1 : 0);
++        return true;
++    };
++    // After a copy of n tokens into rq's slot: the slot holds the prompt's first n tokens as its resident stream and as its pinned checkpoint.
++    auto adopt_copy = [&](ActiveReq& rq, int src, int n) {
++        rq.cached_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + n);
++        rq.shared_prefix = rq.cached_prefix;
++        rq.shared_clean = reqs[src].shared_clean;
++        rq.prompt_ckpt_prefix.clear();
++    };
++    // A request admitted while another slot was still reading toward the same prefix: at its first read step, copy that slot's checkpoint if it is there by now.
++    auto late_copy = [&](ActiveReq& rq) {
++        rq.read_started = true;
++        int n = 0;
++        const int src = rq.pin > 0 ? find_prefix_source(rq.slot, rq.prompt_ids, rq.prompt_pics, rq.prefill_pos, n) : -1;
++        if (src < 0) return;
++        if (!rq.own_parked) {                                   // the copy overwrites what the slot holds beyond the prefix it was admitted with
++            park_current(rq);
++            rq.own_parked = true;
++        }
++        if (!copy_prefix(src, rq.slot, n)) {
++            // the backend may have spoiled this slot's own pinned checkpoint (ink_backend.h): the host must not claim it; the rest of the slot is untouched
++            rq.shared_prefix.clear();
++            rq.shared_clean = false;
++            return;
++        }
++        adopt_copy(rq, src, n);
++        rq.shared_pending = false;
++        rq.read_clean = rq.shared_clean;
++        rq.reused_tokens = n;
++        rq.prefill_pos = rq.cur_pos = n;
++        if (n >= rq.ckpt_at) rq.ckpt_pending = false;
++    };
+     auto prepare_req = [&](const ParsedGen& pg, ActiveReq& rq, std::string& err) -> bool {
+         priority_slot_change(pg.slot);
+         rq.active = true;
+@@ -935,8 +997,16 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         // Because prompt_ckpt_prefix is saved at prompt_len - 1 before generation, BOTH multi-turn follow-ups
+         // (even if hidden thinking or stop tokens differed) AND exact repeats reuse the full prior prompt!
+         // A prompt with pictures (STRATA_INK_PIC_REUSE, default on) takes the same test, plus: the pictures inside the resident prefix must be the same pictures
+-        // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only.
++        // (a SHA-256 of the exact pixels and the pad run's position, ink_pic_reuse.h). The shared (pinned) prefix stays text only: with STRATA_INK_PREFIX_COPY a prompt with pictures may pin up to its first picture.
+         int reuse = 0;
++        bool from_shared = false;   // the reuse comes from a pinned (shared) checkpoint: it stays, and this request saves none of its own
++        bool own_parked = false;    // the slot's own conversation was parked for this request (once, before the first overwrite)
++        bool shared_done = false;   // the slot's own pinned checkpoint was restored in the selection loop (relaxed requests)
++        bool copied = false;        // the reuse is a copy of another slot's pinned checkpoint (at most one copy per request: the late copy is then skipped)
++        // STRATA_INK_PREFIX_COPY and a positive pin: the only requests that leave the v0.2.29 rules. A text prompt qualifies; a prompt with pictures only with the picture reuse on and a pin that ends at or
++        // before the first picture (pin <= start of its first pad run), so a pinned snapshot never holds picture rows; any other pin on such a prompt is ignored, as in v0.2.29.
++        const bool relaxed = prefix_copy && pg.pin > 0 &&
++            (pg.images.empty() || (pic_reuse && !rq.prompt_pics.empty() && pg.pin <= rq.prompt_pics.front().start));
+         if (pg.images.empty() || pic_reuse) {
+             int full_match = 0;
+             if (!rq.cached_prefix.empty() && static_cast<int>(rq.cached_prefix.size()) < rq.prompt_len) {
+@@ -952,81 +1022,135 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                 while (m < plen && rq.prompt_ckpt_prefix[m] == rq.prompt_ids[m]) ++m;
+                 if (m == plen && pics_match(rq.ckpt_pics, plen, rq.prompt_pics)) ckpt_match = plen;
+             }
++            // The slot's own pinned checkpoint: of exactly the request's pin, as before; of another size only if it is clean (and the request pins at all).
+             int shared_match = 0;
+-            if (pg.images.empty() && pg.pin > 0 && static_cast<int>(rq.shared_prefix.size()) == pg.pin &&
++            if ((pg.images.empty() || relaxed) && pg.pin > 0 &&
++                (static_cast<int>(rq.shared_prefix.size()) == pg.pin ||
++                 (relaxed && rq.shared_clean && !rq.shared_prefix.empty() && static_cast<int>(rq.shared_prefix.size()) < rq.prompt_len)) &&
++                (!relaxed || pics_match(no_pics, static_cast<int>(rq.shared_prefix.size()), rq.prompt_pics)) &&
+                 std::equal(rq.shared_prefix.begin(), rq.shared_prefix.end(), rq.prompt_ids.begin())) {
+-                shared_match = pg.pin;
++                shared_match = static_cast<int>(rq.shared_prefix.size());
+             }
+             // #7620 (--slot-cache-mib): a parked conversation this prompt starts with, longer than anything the slot itself offers, comes back; and the slot's
+             // own conversation is parked first when this request is about to overwrite it (neither its stream nor its checkpoint continues into this prompt)
+-            bool parked_done = false;
+-            if (park_budget > 0 || disk_on) {
+-                const int best_here = std::max({full_match, ckpt_match, shared_match});
+-                int pi = -1, pl = 0;
+-                for (size_t i = 0; i < parked.size(); ++i) {
+-                    const int n = static_cast<int>(parked[i].prefix.size());
+-                    if (n > pl && n > best_here && n < rq.prompt_len &&
+-                        std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
+-                        pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+-                }
+-                // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart)
+-                ParkedConv from_file;
+-                bool have_file = false;
+-                if (pi < 0 && disk_on) {
+-                    std::vector<uint8_t> payload;
+-                    std::string fnote;
+-                    int fn = 0;
+-                    const double t0 = now_s();
+-                    if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
+-                        auto st = backend.parked_from_bytes(payload.data(), payload.size());
+-                        if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
+-                            from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
+-                            for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
+-                            from_file.bytes = payload.size();
+-                            from_file.st = std::move(st);
+-                            have_file = true;
+-                            pl = fn;
+-                            std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
+-                        } else {
+-                            std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
+-                        }
+-                    } else if (!fnote.empty()) {
+-                        std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
++            // Opt-in (relaxed): another slot's clean pinned checkpoint is one more candidate. The choice is the longest usable prefix; on equal length the slot's own state wins, then
++            // the copy, then RAM, then disk. A candidate that fails is struck out and the choice is made again over the rest (without the relaxed switch the loop runs once, as in v0.2.29).
++            bool parked_done = false;      // a parked or disk conversation was taken: the slot was rewritten, or reset when it could not be put back
++            bool copy_failed = false;
++            bool disk_failed = false;
++            for (;;) {
++                int copy_n = 0;
++                const int copy_src = (relaxed && !copy_failed)
++                    ? find_prefix_source(rq.slot, rq.prompt_ids, rq.prompt_pics, std::max({full_match, ckpt_match, shared_match}), copy_n) : -1;
++                if (park_budget > 0 || disk_on) {
++                    const int best_here = std::max({full_match, ckpt_match, shared_match, copy_n});
++                    int pi = -1, pl = 0;
++                    for (size_t i = 0; i < parked.size(); ++i) {
++                        const int n = static_cast<int>(parked[i].prefix.size());
++                        if (n > pl && n > best_here && n < rq.prompt_len &&
++                            std::equal(parked[i].prefix.begin(), parked[i].prefix.end(), rq.prompt_ids.begin()) &&
++                            pics_match(parked[i].pics, n, rq.prompt_pics) && pics_match(rq.prompt_pics, n, parked[i].pics)) { pi = static_cast<int>(i); pl = n; }
+                     }
+-                }
+-                if (pi >= 0 || have_file) {
+-                    ParkedConv taken;
+-                    if (have_file) {
+-                        taken = std::move(from_file);
+-                    } else {
+-                        taken = std::move(parked[static_cast<size_t>(pi)]);
+-                        park_forget(static_cast<size_t>(pi));
++                    // 0.2.25 item 1: nothing in memory is better than what the slot has: a conversation file may be (the first turn after a restart); relaxed: or better than the RAM one
++                    ParkedConv from_file;
++                    bool have_file = false;
++                    if ((pi < 0 || relaxed) && disk_on && !disk_failed) {
++                        std::vector<uint8_t> payload;
++                        std::string fnote;
++                        int fn = 0;
++                        const double t0 = now_s();
++                        if (conv_disk.load_best(rq.prompt_ids, rq.prompt_pics, payload, fn, fnote, std::max(best_here, pl))) {
++                            auto st = backend.parked_from_bytes(payload.data(), payload.size());
++                            if (st && static_cast<int>(rq.prompt_ids.size()) > fn) {
++                                from_file.prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + fn);
++                                for (const PicSpan& ps : rq.prompt_pics) if (ps.start < fn) from_file.pics.push_back(ps);
++                                from_file.bytes = payload.size();
++                                from_file.st = std::move(st);
++                                have_file = true;
++                                pl = fn;
++                                std::fprintf(stderr, "[ink-serve] slot %d: conversation of %d tokens read from the conversation cache (%.0f MiB, %.2f s)\n", rq.slot, fn, payload.size() / 1048576.0, now_s() - t0);
++                            } else {
++                                disk_failed = true;
++                                std::fprintf(stderr, "[ink-serve] slot %d: the conversation file of %d tokens does not fit this engine's layout: not used\n", rq.slot, fn);
++                            }
++                        } else if (!fnote.empty()) {
++                            std::fprintf(stderr, "[ink-serve] %s\n", fnote.c_str());
++                        }
+                     }
+-                    park_current(rq);                                  // the slot's own conversation changes places with the parked one
+-                    parked_done = true;
+-                    if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
+-                        reuse = pl;
+-                        rq.cached_prefix = taken.prefix;
+-                        rq.prompt_ckpt_prefix = taken.prefix;          // the checkpoint came back with it: the next request can use it again
+-                        rq.ckpt_pics = taken.pics;
+-                        rq.shared_prefix.clear();                      // the K/V it pinned was rewritten
+-                        std::fprintf(stderr, "[ink-serve] slot %d: parked conversation of %d tokens put back (%zu parked, %.0f MiB)\n", rq.slot, pl, parked.size(), parked_bytes / 1048576.0);
+-                    } else {
++                    if (pi >= 0 || have_file) {
++                        ParkedConv taken;
++                        if (have_file) {
++                            taken = std::move(from_file);
++                            disk_failed = true;                        // the file is read once: if it cannot be put back, the choice goes on without it
++                        } else {
++                            taken = std::move(parked[static_cast<size_t>(pi)]);
++                            park_forget(static_cast<size_t>(pi));
++                        }
++                        if (!own_parked) park_current(rq);             // the slot's own conversation changes places with the parked one
++                        own_parked = true;
++                        parked_done = true;
++                        if (backend.unpark_slot(rq.slot, pl, *taken.st)) {
++                            reuse = pl;
++                            rq.cached_prefix = taken.prefix;
++                            rq.prompt_ckpt_prefix = taken.prefix;      // the checkpoint came back with it: the next request can use it again
++                            rq.ckpt_pics = taken.pics;
++                            rq.shared_prefix.clear();                  // the K/V it pinned was rewritten
++                            std::fprintf(stderr, "[ink-serve] slot %d: parked conversation of %d tokens put back (%zu parked, %.0f MiB)\n", rq.slot, pl, parked.size(), parked_bytes / 1048576.0);
++                            break;
++                        }
+                         backend.reset_slot(rq.slot);                   // the K/V may be half written: read from the start
+                         rq.cached_prefix.clear();
+                         rq.prompt_ckpt_prefix.clear();
+                         rq.shared_prefix.clear();
++                        full_match = ckpt_match = shared_match = 0;    // nothing the slot held is there any more
+                         std::fprintf(stderr, "[ink-serve] slot %d: the parked conversation of %d tokens could not be put back\n", rq.slot, pl);
++                        if (relaxed) continue;
++                    } else if (full_match == 0 && ckpt_match == 0 && !own_parked) {
++                        park_current(rq);
++                        own_parked = true;
++                    }
++                }
++                if (relaxed && copy_src < 0 && shared_match > full_match && shared_match > ckpt_match) {
++                    // the slot's own pinned checkpoint is the longest usable prefix: if it cannot be restored it is struck out and the choice is made again over the shorter candidates
++                    if (backend.restore_shared_checkpoint(rq.slot, shared_match)) {
++                        reuse = shared_match;
++                        from_shared = true;
++                        shared_done = true;
++                        rq.cached_prefix = rq.shared_prefix;
++                        rq.prompt_ckpt_prefix.clear();
++                        break;
+                     }
+-                } else if (full_match == 0 && ckpt_match == 0) {
+-                    park_current(rq);
++                    rq.shared_prefix.clear();
++                    rq.shared_clean = false;
++                    shared_match = 0;
++                    continue;
+                 }
++                if (relaxed && copy_src >= 0) {
++                    if (!own_parked) {                                 // the copy overwrites a partial match of the slot's own conversation: it is parked first
++                        park_current(rq);
++                        own_parked = true;
++                    }
++                    if (copy_prefix(copy_src, rq.slot, copy_n)) {
++                        reuse = copy_n;
++                        from_shared = true;
++                        copied = true;
++                        adopt_copy(rq, copy_src, copy_n);
++                        break;
++                    }
++                    // a failed copy may have spoiled this slot's own pinned checkpoint; the rest of the slot is untouched (ink_backend.h)
++                    copy_failed = true;
++                    rq.shared_prefix.clear();
++                    shared_match = 0;
++                    continue;
++                }
++                break;
+             }
+-            if (parked_done) {
++            if (parked_done || copied || shared_done) {
+                 // decided above
+             } else if (shared_match > full_match && shared_match > ckpt_match &&
+                 backend.restore_shared_checkpoint(rq.slot, shared_match)) {
+                 reuse = shared_match;
++                from_shared = true;
+                 rq.cached_prefix = rq.shared_prefix;
+                 // The next branch overwrites global KV after the shared boundary.
+                 rq.prompt_ckpt_prefix.clear();
+@@ -1038,6 +1162,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             } else if (shared_match > 0 && shared_match > full_match &&
+                        backend.restore_shared_checkpoint(rq.slot, shared_match)) {
+                 reuse = shared_match;
++                from_shared = true;
+                 rq.cached_prefix = rq.shared_prefix;
+                 rq.prompt_ckpt_prefix.clear();
+             } else if (full_match > 0) {
+@@ -1056,8 +1181,11 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         // the slot's resident prefix now continues as this request's prompt: its pictures are this prompt's pictures (the ones inside the reused part are equal by the test above)
+         rq.cached_pics = rq.prompt_pics;
+         if (reuse < static_cast<int>(rq.shared_prefix.size())) rq.shared_prefix.clear();
+-        rq.pin = pg.images.empty() ? pg.pin : 0;
+-        rq.shared_pending = rq.pin > reuse && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
++        rq.pin = (pg.images.empty() || relaxed) ? pg.pin : 0;
++        rq.shared_pending = rq.pin > reuse && !from_shared && static_cast<int>(rq.shared_prefix.size()) != rq.pin;
++        rq.read_clean = reuse == 0 || (from_shared && rq.shared_clean);
++        rq.own_parked = own_parked;
++        rq.read_started = copied || !relaxed;   // only a relaxed request that has not copied yet tries the late copy
+         rq.reused_tokens = reuse;
+         // ckpt=0 (a later pass of one request: the thinking budget's wrap-up, a reply written again): the checkpoint of the
+         // request's first pass, at the end of the prompt the client sends back, stays; this pass's longer prompt would replace it.
+@@ -1552,6 +1680,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     // Whole-slot sequential prefill (1 full forward_seq per slot instead of 64x M=5 -> 15x faster C64 prefill!)
+                     int s = pf_slots[0];
+                     auto& rq = reqs[s];
++                    if (!rq.read_started) late_copy(rq);
+                     const int rem = rq.prompt_len - rq.prefill_pos;
+                     int take = std::min(rem, token_budget);
+                     // the checkpoint position is rq.ckpt_at (the prompt end - 1, or the tail-role checkpoint of #7241); a backend that saves the prompt-end checkpoint asynchronously
+@@ -1588,6 +1717,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     }
+                     for (int s : pf_slots) {
+                         auto& rq = reqs[s];
++                        if (!rq.read_started) late_copy(rq);
+                         const int rem = rq.prompt_len - rq.prefill_pos;
+                         int take = std::min(rem, per_slot);
+                         // #6627: Pause 1 token before prompt_len so we save the exact prompt-end checkpoint at prompt_len - 1!
+@@ -1663,6 +1793,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         for (int s = 0; s < P; ++s) {
+             if (prefill_fed[s] > 0) {
+                 auto& rq = reqs[s];
++                if (prefill_fed[s] != chunk_sz || rq.prefill_pos % chunk_sz != 0 || batch.n_tokens != prefill_fed[s]) rq.read_clean = false;
+                 for (int k = 0; k < prefill_fed[s]; ++k) rq.cached_prefix.push_back(rq.prompt_ids[rq.prefill_pos + k]);
+                 rq.prefill_pos += prefill_fed[s];
+                 rq.cur_pos = rq.prefill_pos;
+@@ -1672,6 +1803,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     rq.shared_prefix.clear();
+                     if (backend.save_shared_checkpoint(rq.slot, rq.pin)) {
+                         rq.shared_prefix.assign(rq.prompt_ids.begin(), rq.prompt_ids.begin() + rq.pin);
++                        rq.shared_clean = rq.read_clean;
+                     }
+                 }
+                 if (rq.ckpt_pending && (rq.prefill_pos == rq.ckpt_at || (backend.prefers_async_prompt_ckpt() && rq.ckpt_at == rq.prompt_len - 1 && rq.prefill_pos == rq.prompt_len))) {
+diff --git a/engine/src/inkling2/test_shared_prefix_copy.py b/engine/src/inkling2/test_shared_prefix_copy.py
+new file mode 100644
+index 000000000..0e46af4dc
+--- /dev/null
++++ b/engine/src/inkling2/test_shared_prefix_copy.py
+@@ -0,0 +1,886 @@
++"""Cross-slot shared-prefix copy (design/prefix-cache-plan.md rev 3), CPU only, on the mock backend of ink_prefix_mock.cpp.
++
++The mock runs with INK_TEST_SHAPE=1: its recurrent state depends on the shape of every step a slot was fed (rows of the slot, rows of the
++others), so a state that was not read in full 64-row steps alone differs from a cold read, and a wrong copy changes the generated tokens.
++Every result is compared with the tokens of a fresh engine that reads the same prompt cold.  Pins are multiples of the mock's chunk (64).
++test_shared_prefix.py (upstream's) is separate and unchanged.
++
++Beyond the plan's regression it covers, against the same cold references: a source that is not eligible (stock behaviour = no copy), a parked
++conversation in RAM or on disk that is longer, shorter or as long as the live clean prefix, pictures (a text source never serves a prompt whose
++pad rows came from a picture, and the other way round), a reset or cancelled source or destination, and a copy that fails (dst untouched / half written).
++The tie order the tests encode: own slot > another slot's live clean copy > parked RAM > conversation file; a parked state wins only if strictly longer.
++"""
++import json
++import os
++import queue
++import shutil
++import struct
++import subprocess
++import sys
++import tempfile
++import threading
++import time
++import unittest
++import zlib
++
++ENGINE = sys.argv.pop(1)
++CHUNK = 64
++
++
++def seq(seed, n):
++    """n token ids in 1..62 (the mock's vocabulary is 64 with 63 = EOS)."""
++    out, x = [], seed * 7919 + 13
++    for _ in range(n):
++        x = (x * 1103515245 + 12345) & 0x7FFFFFFF
++        out.append(1 + (x >> 8) % 62)
++    return out
++
++
++def differs(ids, at):
++    """ids with the token at `at` changed."""
++    out = list(ids)
++    out[at] = out[at] % 62 + 1
++    return out
++
++
++class Engine:
++    def __init__(self, parallel=2, step_us=0, min_slot=None, copy=True, shape=True, **extra):
++        env = dict(os.environ, INK_TEST_SHAPE="1" if shape else "0", INK_TEST_PARALLEL=str(parallel), **extra)
++        env.pop("STRATA_INK_PREFIX_COPY", None)
++        if copy:
++            env["STRATA_INK_PREFIX_COPY"] = "1"
++        if step_us:
++            env["INK_TEST_STEP_US"] = str(step_us)
++        if min_slot is not None:
++            env["STRATA_INK_PREFILL_MIN_SLOT"] = str(min_slot)
++        self.p = subprocess.Popen([ENGINE], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
++        self.err = []                  # stderr lines
++        self.lines = queue.Queue()
++        threading.Thread(target=lambda: [self.err.append(l.rstrip("\n")) for l in self.p.stderr], daemon=True).start()
++        threading.Thread(target=lambda: [self.lines.put(l.rstrip("\n")) for l in self.p.stdout], daemon=True).start()
++        self.slot = {}                 # slot -> {tokens, reuse, done}
++        self.pp = []
++        while not self.next_line(10).startswith("READY "):
++            pass
++
++    def next_line(self, timeout=20):
++        try:
++            return self.lines.get(timeout=timeout)
++        except queue.Empty:
++            raise AssertionError("no output from the engine; stderr: %s" % self.err[-5:])
++
++    def submit(self, slot, ids, pin=None, max_new=12, images=()):
++        """BGEN with slot_read=1: DONE (with the admission's reuse) and BADM at admission, tokens as BT, BDONE at the end."""
++        self.slot[slot] = {"tokens": [], "reuse": None, "done": False, "bdone": ""}
++        cmd = f"BGEN {slot} {max_new} slot_read=1" + (f" pin={pin}" if pin else "")
++        for im in images:
++            cmd += " image=" + im.replace("%", "%25").replace(" ", "%20")
++        self.p.stdin.write(cmd + " " + ",".join(map(str, ids)) + "\n")
++        self.p.stdin.flush()
++        while self.slot[slot]["reuse"] is None:
++            self.pump(1)
++        return self.slot[slot]
++
++    def pump(self, timeout=20):
++        line = self.next_line(timeout)
++        f = line.split()
++        if f[0] == "ERR":
++            raise AssertionError(line)
++        if f[0] == "DONE":
++            for st in self.slot.values():           # the DONE of a slot_read request belongs to the one still awaiting it
++                if st["reuse"] is None:
++                    st["reuse"] = int(f[-1])
++                    break
++        elif f[0] == "BT":
++            self.slot[int(f[1])]["tokens"].append(int(f[2]))
++        elif f[0] == "BDONE":
++            st = self.slot[int(f[1])]
++            st["done"], st["bdone"] = True, line
++        return line
++
++    def wait(self, *slots):
++        while not all(self.slot[s]["done"] for s in slots):
++            self.pump()
++        return [self.slot[s] for s in slots]
++
++    def run(self, slot, ids, pin=None, max_new=12, images=()):
++        self.submit(slot, ids, pin, max_new, images)
++        return self.wait(slot)[0]
++
++    def stop(self, slot):
++        self.p.stdin.write(f"BSTOP {slot}\n")
++        self.p.stdin.flush()
++
++    def reset(self, slot, ids=(1, 2, 3)):
++        """BCO: the slot is idle and is wiped (stream, checkpoints); the pre-warm of the mock is not supported, so it stays empty."""
++        self.p.stdin.write(f"BCO {slot} " + ",".join(map(str, ids)) + "\n")
++        self.p.stdin.flush()
++        while not self.next_line().startswith("BCOK "):
++            pass
++
++    def log(self, text):
++        time.sleep(0.1)
++        return [l for l in self.err if text in l]
++
++    def copies(self):
++        time.sleep(0.1)                # stderr arrives on its own pipe
++        return [l for l in self.err if l.startswith("[ink-serve] prefix copy slot=")]
++
++    def close(self):
++        self.p.stdin.write("QUIT\n")
++        self.p.stdin.flush()
++        self.p.stdin.close()
++        self.p.wait(timeout=10)
++        if self.p.returncode:
++            raise AssertionError(f"engine exit {self.p.returncode}: {self.err[-5:]}")
++
++
++# The plan's regression, scaled to the mock's chunk: root pins 128 (17,920), the subagents pin 192 (18,432) and differ from 128 on.
++P = seq(1, 128)
++ROOT = P + seq(2, 70)
++SUB1 = P + seq(3, 64) + seq(4, 40)
++SUB2 = P + seq(5, 64) + seq(6, 40)
++SUB3 = P + seq(7, 64) + seq(8, 40)
++
++
++class Base(unittest.TestCase):
++    """SHAPE False (the mock's recurrent state ignores step shapes): for tests whose reuse comes from a prompt-end checkpoint or a parked state,
++    which are never exact against a cold read in a shaped mock; the K/V rows are still compared through the logits, so a wrong source still shows."""
++    cold_cache = {}
++    SHAPE = True
++
++    def engine(self, **kw):
++        e = Engine(shape=self.SHAPE, **kw)
++        self.addCleanup(e.close)
++        return e
++
++    def cold(self, ids, max_new=12, images=(), **env):
++        key = (tuple(ids), max_new, tuple(images), tuple(sorted(env.items())), self.SHAPE)
++        if key not in Base.cold_cache:
++            e = Engine(parallel=1, shape=self.SHAPE, **env)
++            try:
++                Base.cold_cache[key] = e.run(0, ids, max_new=max_new, images=images)["tokens"]
++            finally:
++                e.close()
++        return Base.cold_cache[key]
++
++    def check(self, r, ids, reuse):
++        self.assertEqual(r["reuse"], reuse)
++        self.assertEqual(r["tokens"], self.cold(ids))
++
++
++
++class ColdReference(Base):
++    def test_a_slot_read_alone_equals_the_cold_reference_and_an_unclean_read_does_not(self):
++        e = self.engine(parallel=3, step_us=3000)
++        self.assertEqual(e.run(1, SUB1)["tokens"], self.cold(SUB1))
++        # the same prompt read beside a decoder (63-row chunks) must differ in this mock; otherwise the tests below prove nothing
++        e.submit(2, seq(9, 5), max_new=100)
++        beside = e.run(0, SUB1)["tokens"]
++        self.assertNotEqual(beside, self.cold(SUB1))
++        e.wait(2)
++
++
++class CrossSlotCopy(Base):
++    def test_root_sub1_sub2_across_slots_both_reuse_the_root_checkpoint(self):
++        e = self.engine(parallel=3)
++        self.check(e.run(0, ROOT, pin=128), ROOT, 0)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 128)
++        self.assertEqual(len(e.copies()), 1)
++        self.assertIn("slot=1 from=0 n=128 ", e.copies()[0])
++        self.assertTrue(e.copies()[0].endswith("clean=1"))
++        self.check(e.run(2, SUB2, pin=192), SUB2, 128)            # slot 1 did not replace its checkpoint, slot 0 still has 128
++        self.assertIn("slot=2 from=0 n=128 ", e.copies()[1])
++        # slot 1 keeps the 128 checkpoint after its own request: the next sub, in slot 1 itself, restores it (no copy)
++        self.check(e.run(1, SUB3, pin=192), SUB3, 128)
++        self.assertEqual(len(e.copies()), 2)
++
++    def test_the_same_three_in_one_slot(self):
++        e = self.engine(parallel=3)
++        self.check(e.run(0, ROOT, pin=128), ROOT, 0)
++        self.check(e.run(0, SUB1, pin=192), SUB1, 128)
++        self.check(e.run(0, SUB2, pin=192), SUB2, 128)            # the checkpoint is still the root's 128 after each
++        self.check(e.run(0, SUB3, pin=192), SUB3, 128)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_copy_of_a_copy_after_the_first_slot_is_overwritten(self):
++        e = self.engine(parallel=3)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 128)            # slot 1 holds a copy of slot 0's checkpoint
++        self.assertEqual(e.run(0, seq(11, 300), pin=128)["reuse"], 0)    # slot 0 now holds another prefix: A is gone
++        self.check(e.run(2, SUB2, pin=192), SUB2, 128)            # a clean copy stays clean: slot 2 copies from slot 1
++        self.assertIn("slot=2 from=1 n=128 ", e.copies()[-1])
++        self.assertTrue(e.copies()[-1].endswith("clean=1"))
++
++    def test_the_longest_matching_checkpoint_wins(self):
++        e = self.engine(parallel=3)
++        deep = P + seq(3, 64)                                      # 192 tokens
++        e.run(0, deep + seq(4, 40), pin=192)
++        e.run(1, ROOT, pin=128)
++        again = deep + seq(21, 30)
++        self.check(e.run(2, again, pin=192), again, 192)
++        self.assertIn("from=0 n=192 ", e.copies()[-1])
++
++
++class LateCopy(Base):
++    def test_a_request_admitted_while_the_source_still_reads_copies_at_its_first_read_step(self):
++        # one slot reads at a time (MIN_SLOT 64 = chunk), each step takes 20 ms: slot 1 is admitted long before slot 0's pin
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK)
++        long_root = P + seq(2, 640)
++        e.submit(0, long_root, pin=128, max_new=1)
++        b = e.submit(1, SUB1, pin=192, max_new=12)
++        self.assertEqual(b["reuse"], 0)                            # admitted before slot 0 had its checkpoint: DONE says 0
++        e.wait(0, 1)
++        self.assertEqual(b["tokens"], self.cold(SUB1))
++        self.assertEqual(len(e.copies()), 1)
++        self.assertIn("slot=1 from=0 n=128 ", e.copies()[0])
++        # the copy is slot 1's resident stream: its next turn is a continuation of what the slot holds (reuse far past the 128)
++        nxt = e.run(1, SUB1 + b["tokens"] + seq(31, 20), pin=192)
++        self.assertGreater(nxt["reuse"], len(SUB1))
++
++    def test_a_late_request_whose_source_never_gets_the_checkpoint_reads_cold(self):
++        e = self.engine(parallel=2, step_us=5000, min_slot=CHUNK)
++        e.submit(0, P + seq(2, 300), pin=128, max_new=1)
++        other = seq(40, 200) + seq(41, 10)
++        e.submit(1, other, pin=192, max_new=12)                    # a different prefix altogether
++        e.wait(0, 1)
++        self.assertEqual(e.slot[1]["tokens"], self.cold(other))
++        self.assertEqual(e.copies(), [])
++
++
++class NoCopy(Base):
++    def test_wrong_token_inside_the_prefix_reads_cold(self):
++        for at in (0, 5, 63, 64, 127):
++            with self.subTest(at=at):
++                e = self.engine(parallel=2)
++                e.run(0, ROOT, pin=128)
++                wrong = differs(SUB1, at)
++                self.check(e.run(1, wrong, pin=192), wrong, 0)
++                self.assertEqual(e.copies(), [])
++
++    def test_the_source_slot_reset_or_overwritten_before_the_copy(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        e.run(0, seq(50, 100), pin=64)                             # reuse 0: slot 0 is reset, its 128 checkpoint is gone
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_an_unpinned_branch_that_overwrites_the_sources_rows(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        e.run(0, P[:70] + seq(51, 80))                             # no pin; shares 70 tokens with the held stream, overwrites rows 70.. of slot 0
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_an_unaligned_pin_is_never_clean(self):
++        e = self.engine(parallel=2)
++        unaligned = P[:100] + seq(2, 70)
++        e.run(0, unaligned, pin=100)
++        again = P[:100] + seq(3, 70)
++        self.assertEqual(e.run(1, again, pin=100)["reuse"], 0)     # upstream's exact-size restore is same-slot only
++        self.assertEqual(e.copies(), [])
++        # the slot's own exact-pin restore still works (not exact against a cold read: an unaligned checkpoint, as upstream)
++        self.assertEqual(e.run(1, differs(again, 120), pin=100)["reuse"], 100)
++
++    def test_a_source_read_beside_a_decoder_is_unclean(self):
++        e = self.engine(parallel=3, step_us=3000)
++        e.submit(2, seq(9, 5), max_new=100)                        # a decoder: slot 0's reads are 63 rows
++        e.run(0, ROOT, pin=128)
++        e.wait(2)                                                  # the decoder ends before the next read, which then runs alone
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_source_that_started_from_a_held_stream_is_unclean(self):
++        e = self.engine(parallel=2)
++        first = seq(60, 94)
++        e.run(0, first)                                            # no pin: slot 0 holds this conversation
++        second = first + seq(61, 40) + seq(62, 60)
++        e.run(0, second, pin=128)                                  # reads [93, 128) after the held stream: a short step
++        third = second[:128] + seq(63, 70)
++        self.check(e.run(1, third, pin=192), third, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_request_without_a_pin_does_not_copy(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_prompt_that_ends_at_the_checkpoint_is_not_a_match(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, P, pin=64), P, 0)                      # the prompt is exactly the 128 tokens: reuse must stay below the prompt
++        self.assertEqual(e.copies(), [])
++        one_more = P + [7]
++        self.check(e.run(1, one_more, pin=64), one_more, 128)      # one token longer: the whole 128 is reusable
++        self.assertEqual(len(e.copies()), 1)
++
++    def test_a_cold_engine_without_pins_has_no_copies(self):
++        e = self.engine(parallel=2)
++        e.run(0, ROOT)
++        self.check(e.run(1, SUB1), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++
++class StockOff(Base):
++    """The switch (STRATA_INK_PREFIX_COPY) off, or a request that is not a text prompt with a pin: v0.2.29's own rules, which are the reference.
++    With it on the copy may change the reuse, never the tokens."""
++
++    def test_switch_off_a_pinned_request_in_another_slot_reads_cold(self):
++        for value in (None, "0"):
++            with self.subTest(value=value):
++                e = self.engine(parallel=3, copy=False, **({"STRATA_INK_PREFIX_COPY": value} if value else {}))
++                e.run(0, ROOT, pin=128)
++                self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++                self.assertEqual(e.copies(), [])
++                self.assertEqual(e.log("prefix copy on"), [])
++
++    def test_switch_off_the_slots_own_pin_is_matched_only_at_its_exact_size(self):
++        e = self.engine(parallel=2, copy=False)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(0, SUB1, pin=192), SUB1, 0)               # 128 != 192: v0.2.29 reads this cold
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(0, SUB2, pin=128), SUB2, 128)             # the exact pin is restored, as before
++
++    def test_switch_on_announces_itself_and_the_slots_own_pin_of_another_size_is_matched(self):
++        e = self.engine(parallel=2)
++        self.assertEqual(len(e.log("prefix copy on")), 1)
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(0, SUB1, pin=192), SUB1, 128)
++
++    def test_one_slot_and_three_slots_answer_the_same_and_the_copy_only_adds_reuse(self):
++        one, three = self.engine(parallel=1), self.engine(parallel=3)
++        one.run(0, ROOT, pin=128)
++        three.run(0, ROOT, pin=128)
++        for ids, slot in ((SUB1, 1), (SUB2, 2)):
++            x, y = one.run(0, ids, pin=192), three.run(slot, ids, pin=192)
++            self.assertEqual(x["reuse"], y["reuse"])
++            self.assertEqual(x["tokens"], y["tokens"])
++        self.assertEqual(one.copies(), [])
++        self.assertEqual(len(three.copies()), 2)
++
++    def test_a_backend_without_pinned_checkpoints_never_copies(self):
++        e = self.engine(parallel=2, INK_TEST_NO_CHECKPOINT="1")
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_one_more_slot_than_requests_changes_nothing_for_unpinned_prompts(self):
++        e = self.engine(parallel=4)
++        self.check(e.run(3, ROOT), ROOT, 0)
++        self.check(e.run(2, SUB1), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++
++def parked_length(e):
++    """n of the first 'parked conversation of n tokens put back' / 'conversation of n tokens read from the conversation cache' line, or None."""
++    for l in e.log("conversation of "):
++        for part in l.split("conversation of ")[1:]:
++            if "put back" in part or "read from the conversation cache" in part:
++                return int(part.split()[0])
++    return None
++
++
++class Competing(Base):
++    """A live clean prefix in another slot against a parked conversation (RAM: --slot-cache-mib) or a conversation file (--conversation-cache-dir).
++    Slot 0 holds ROOT's clean pin of 128 in every test.  A conversation is parked when a request on its slot overwrites it."""
++    PARK = {"INK_TEST_SLOT_CACHE_MIB": "64"}
++    SHAPE = False
++
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="inkcopy")
++        self.addCleanup(shutil.rmtree, self.dir, True)
++
++    def env(self, disk):
++        return {"INK_TEST_CONV_DIR": os.path.join(self.dir, "conv")} if disk else dict(self.PARK)
++
++    def park(self, e, slot, ids, **kw):
++        """Slot `slot` reads `ids` (no pin, no checkpoint of its own beyond the prompt-end one) and is then overwritten, which parks it."""
++        e.run(slot, ids, max_new=1, **kw)
++        e.run(slot, seq(90 + slot, 100 + slot))
++        self.assertEqual(e.copies(), [])
++
++    def test_a_parked_conversation_longer_than_the_live_copy_wins_and_answers_as_cold(self):
++        for disk in (False, True):
++            with self.subTest(disk=disk):
++                e = self.engine(parallel=3, **self.env(disk))
++                e.run(0, ROOT, pin=128)
++                long = SUB1 + seq(12, 30)                                  # 232 tokens: its prompt-end checkpoint is the longest prefix on offer
++                self.park(e, 1, long)
++                again = long + seq(13, 25)
++                r = e.run(2, again, pin=192)
++                self.assertGreater(r["reuse"], 128)
++                self.assertEqual(r["tokens"], self.cold(again))
++                self.assertEqual(e.copies(), [])
++                self.assertEqual(parked_length(e), r["reuse"])
++
++    def test_a_live_copy_longer_than_the_parked_conversation_wins(self):
++        for disk in (False, True):
++            with self.subTest(disk=disk):
++                e = self.engine(parallel=3, **self.env(disk))
++                e.run(0, ROOT, pin=128)
++                self.park(e, 1, P[:80] + seq(14, 20))                      # a conversation that shares 80 tokens with the prompt below
++                r = e.run(2, SUB1, pin=192)
++                self.check(r, SUB1, 128)
++                self.assertEqual(len(e.copies()), 1)
++                self.assertIsNone(parked_length(e))
++
++    def test_a_tie_goes_to_the_live_copy(self):
++        for disk in (False, True):
++            with self.subTest(disk=disk):
++                e = self.engine(parallel=3, **self.env(disk))
++                e.run(0, ROOT, pin=128)
++                self.park(e, 1, P + [7])                                   # parked prompt-end checkpoint: exactly the 128 tokens of P
++                again = P + seq(15, 40)
++                r = e.run(2, again, pin=128)
++                self.check(r, again, 128)
++                self.assertEqual(len(e.copies()), 1, "equal length: the copy (nothing to read back from RAM or disk) is used")
++                self.assertIsNone(parked_length(e))
++
++    def test_a_tie_with_the_slots_own_state_goes_to_the_slot(self):
++        e = self.engine(parallel=3, **self.env(False))
++        e.run(0, ROOT, pin=128)
++        e.run(1, P + seq(16, 50), pin=128)                                 # slot 1 pins the same 128 itself (a restore, not a copy, since it is the same length)
++        n = len(e.copies())
++        r = e.run(1, SUB1, pin=192)
++        self.check(r, SUB1, 128)
++        self.assertEqual(len(e.copies()), n)
++
++    def test_a_put_back_over_the_source_slot_ends_its_eligibility(self):
++        e = self.engine(parallel=3, **self.env(False))
++        z = seq(17, 40)
++        self.park(e, 1, z)                                                 # z is parked
++        e.run(0, ROOT, pin=128)
++        r = e.run(0, z + seq(18, 10))                                      # z comes back into slot 0: its K/V is no longer ROOT's
++        self.assertGreaterEqual(r["reuse"], len(z) - 1)
++        self.check(e.run(2, SUB1, pin=192), SUB1, 0)                       # a copy from slot 0 would be of K/V that is not P: the mock aborts
++        self.assertEqual(e.copies(), [])
++
++    def test_a_put_back_that_fails_reads_again_and_never_loses_the_answer(self):
++        e = self.engine(parallel=3, INK_TEST_UNPARK_FAILS="1", **self.PARK)
++        e.run(0, ROOT, pin=128)
++        long = SUB1 + seq(12, 30)
++        self.park(e, 1, long)
++        again = long + seq(13, 25)
++        r = e.run(2, again, pin=192)
++        self.assertEqual(r["tokens"], self.cold(again))
++        self.assertIn(r["reuse"], (0, 128))                                # read again from the start, or the live copy as the fallback
++        self.assertEqual(len(e.copies()), 1 if r["reuse"] else 0)
++
++    def test_the_destination_slots_own_parked_conversation_is_not_lost_by_a_copy(self):
++        e = self.engine(parallel=2, **self.PARK)
++        e.run(0, ROOT, pin=128)
++        conv = seq(19, 90)
++        e.run(1, conv, max_new=1)                                          # slot 1 holds an unrelated conversation
++        r = e.run(1, SUB1, pin=192)                                        # the copy overwrites it: it must be parked first
++        self.check(r, SUB1, 128)
++        back = conv + seq(20, 20)
++        r = e.run(1, back)
++        self.assertGreaterEqual(r["reuse"], len(conv) - 1)
++        self.assertEqual(r["tokens"], self.cold(back))
++
++    # Both tiers at once: a small RAM budget keeps the short state in RAM and sends the long one to the conversation file.
++    BOTH = {"INK_TEST_SLOT_CACHE_BYTES": "2300"}                           # a toy state of n tokens is 16 n + 64 bytes: 128 tokens fit once, 230 do not
++
++    def both_dir(self):
++        self.n = getattr(self, "n", 0) + 1
++        self.conv = os.path.join(self.dir, "conv%d" % self.n)
++        return {"INK_TEST_CONV_DIR": self.conv, **self.BOTH}
++
++    def ram_short_disk_long(self, e):
++        """Slot 1 parks a long conversation (to the file: it does not fit the budget), then a short one (RAM).  Returns the long one's ids."""
++        long = SUB1 + seq(12, 30)
++        e.run(1, long, max_new=1)
++        e.run(1, P[:100] + [8], max_new=1)                                 # parks `long`
++        e.run(1, seq(91, 101))                                             # parks the short one (prefix: the first 100 of P)
++        self.assertEqual(e.copies(), [])
++        self.assertEqual(len([f for f in os.listdir(self.conv) if f.endswith(".inc")]), 1, "the long conversation is in the file")
++        return long
++
++    def test_ram_beats_the_slots_own_state_but_a_strictly_longer_file_wins_when_the_switch_is_on(self):
++        for copy in (True, False):
++            with self.subTest(copy=copy):
++                e = self.engine(parallel=3, copy=copy, **self.both_dir())
++                e.run(2, P[:64] + [9], max_new=1)                          # slot 2's own prompt-end checkpoint: 64 tokens of P
++                long = self.ram_short_disk_long(e)
++                again = long + seq(13, 25)
++                r = e.run(2, again, pin=192)
++                self.assertEqual(r["tokens"], self.cold(again))
++                n = parked_length(e)
++                if copy:
++                    self.assertEqual(r["reuse"], n)
++                    self.assertGreater(n, 200)
++                    self.assertEqual(len(e.log("read from the conversation cache")), 1)
++                else:
++                    self.assertEqual(r["reuse"], 100, "v0.2.29: the RAM state (the 100 tokens of P) is taken and the file is never looked at")
++                    self.assertEqual(e.log("read from the conversation cache"), [])
++
++    def test_equal_ram_and_file_prefer_ram(self):
++        e = self.engine(parallel=3, **self.both_dir())
++        e.run(1, P + [7], max_new=1)
++        e.run(1, P + [8], max_new=1)                                       # parks the first: RAM
++        e.run(1, seq(91, 101))                                             # parks the second: the first no longer fits beside it and goes to the file
++        again = P + seq(15, 40)
++        r = e.run(2, again, pin=128)
++        self.assertEqual(r["tokens"], self.cold(again))
++        self.assertEqual(len(e.log("put back")), 1)
++        self.assertEqual(e.log("read from the conversation cache"), [])
++        self.assertEqual(r["reuse"], 128)
++
++    def test_when_the_longest_copy_fails_a_shorter_parked_state_still_beats_the_slots_own_state(self):
++        deep = P + seq(3, 64)                                              # 192
++        for disk in (False, True):
++            with self.subTest(disk=disk):
++                env = {"INK_TEST_CONV_DIR": os.path.join(self.dir, "c%d" % disk)} if disk else dict(self.PARK)
++                e = self.engine(parallel=3, INK_TEST_COPY_FAILS="1", **env)
++                e.run(0, deep + seq(4, 40), pin=192)                       # the source of the copy that fails
++                e.run(2, P[:64] + [9], max_new=1)                          # slot 2's own checkpoint: 64 tokens of P
++                self.park(e, 1, P + [7])                                   # parked: 128 tokens of P (RAM or file)
++                again = deep + seq(21, 30)
++                r = e.run(2, again, pin=192)
++                self.assertEqual(r["tokens"], self.cold(again))
++                self.assertEqual(r["reuse"], 128)
++                self.assertEqual(parked_length(e), 128)
++                self.assertEqual(e.copies(), [])
++                # the slot ends correct: its next turn continues the stream, whatever it was built from
++                nxt = again + r["tokens"] + seq(22, 20)
++                self.assertEqual(e.run(2, nxt, pin=192)["tokens"], self.cold(nxt))
++
++
++class FailedCopy(Base):
++    """INK_TEST_COPY_FAILS=1: the backend refuses and leaves the destination's K/V as it was (the ink_backend.h contract)."""
++    SHAPE = False
++
++    def test_a_failed_copy_reads_the_prompt_cold(self):
++        e = self.engine(parallel=3, INK_TEST_COPY_FAILS="1")
++        e.run(0, ROOT, pin=128)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++        # the slot is usable afterwards, and another attempt, from the other slot, fails the same way
++        self.check(e.run(1, SUB2, pin=192), SUB2, 0)
++        self.check(e.run(2, SUB3, pin=192), SUB3, 0)
++
++    def test_a_failed_copy_falls_back_to_what_the_slot_itself_holds(self):
++        e = self.engine(parallel=3, INK_TEST_COPY_FAILS="1")
++        e.run(0, ROOT, pin=128)
++        held = P[:90]
++        e.run(1, held + [5], max_new=1)                                    # slot 1's prompt-end checkpoint: 90 tokens of P
++        r = e.run(1, SUB1, pin=192)
++        self.assertEqual(r["tokens"], self.cold(SUB1))
++        self.assertGreater(r["reuse"], 0)                                  # the checkpoint of slot 1 itself, not the 128 of slot 0
++        self.assertLess(r["reuse"], 128)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_failed_copy_drops_the_slots_own_pinned_checkpoint_but_stays_correct(self):
++        e = self.engine(parallel=3, INK_TEST_COPY_FAILS="1")
++        deep = P + seq(3, 64)                                              # 192
++        e.run(0, deep + seq(4, 40), pin=192)
++        e.run(1, ROOT, pin=128)                                            # slot 1: its own clean 128, shorter than slot 0's 192
++        again = deep + seq(21, 30)
++        r = e.run(1, again, pin=192)
++        self.assertEqual(r["tokens"], self.cold(again))
++        self.assertIn(r["reuse"], (0, 128))
++        self.assertEqual(e.copies(), [])
++
++    def test_a_copy_fails_for_a_late_request_and_it_reads_on_from_where_it_is(self):
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK, INK_TEST_COPY_FAILS="1")
++        e.submit(0, P + seq(2, 640), pin=128, max_new=1)
++        b = e.submit(1, SUB1, pin=192, max_new=12)
++        e.wait(0, 1)
++        self.assertEqual(b["tokens"], self.cold(SUB1))
++        self.assertEqual(e.copies(), [])
++
++
++class StaleAndStruckOut(Base):
++    """A pinned checkpoint the host still lists but the backend does not hold (a failed late copy), a failed restore of the slot's own pin, and a copy that
++    overwrites a conversation the slot would otherwise lose.  INK_TEST_COPY_FAILS=2 also spoils dst's own pinned checkpoint; INK_TEST_RESTORE_SHARED_FAILS=1
++    makes restore_shared_checkpoint refuse.  The mock aborts when the serve loop names a source whose pinned checkpoint the backend no longer holds."""
++    SHAPE = False
++    PARK = {"INK_TEST_SLOT_CACHE_MIB": "64"}
++
++    def setUp(self):
++        self.dir = tempfile.mkdtemp(prefix="inkcopy2")
++        self.addCleanup(shutil.rmtree, self.dir, True)
++
++    # m2
++    def test_a_failed_late_copy_does_not_leave_the_slot_as_a_copy_source(self):
++        for mode in ("1", "2"):
++            with self.subTest(copy_fails=mode):
++                e = self.engine(parallel=3, step_us=20000, min_slot=CHUNK, INK_TEST_COPY_FAILS=mode)
++                e.run(1, P[:64] + seq(41, 100), pin=64)                    # slot 1's own clean pin: 64 tokens of P
++                e.submit(0, P + seq(2, 640), pin=128, max_new=1)           # slot 0 is still reading toward its 128 when slot 1 is admitted
++                b = e.submit(1, SUB1, pin=192, max_new=12)
++                self.assertEqual(b["reuse"], 64)                           # admission: slot 1's own pin
++                e.wait(0, 1)
++                self.assertEqual(b["tokens"], self.cold(SUB1))
++                self.assertEqual(e.copies(), [])                           # the late copy was tried and failed
++                e.reset(0)                                                 # the only real source goes away
++                r = e.run(2, P[:64] + seq(42, 120), pin=64)
++                self.assertEqual(r["tokens"], self.cold(P[:64] + seq(42, 120)))
++                self.assertEqual(r["reuse"], 0, "slot 1's 64 is no longer a source: the host cleared it with the failed copy")
++                self.assertEqual(e.copies(), [])
++
++    # m4
++    def test_a_failed_restore_of_the_slots_own_pin_falls_to_a_shorter_copy(self):
++        e = self.engine(parallel=3, INK_TEST_RESTORE_SHARED_FAILS="1")
++        e.run(0, P + seq(9, 70), pin=64)                                   # a clean 64 in slot 0
++        e.run(1, ROOT, pin=128)                                            # slot 1's own clean 128: the longest, so the first choice
++        before = len(e.copies())                                           # slot 1's own ROOT run already copied slot 0's 64
++        r = e.run(1, SUB1, pin=192)
++        self.assertEqual(r["tokens"], self.cold(SUB1))
++        self.assertEqual(r["reuse"], 64)
++        self.assertEqual(len(e.copies()), before + 1)
++        self.assertIn("slot=1 from=0 n=64 ", e.copies()[-1])
++
++    def test_a_failed_restore_of_the_slots_own_pin_falls_to_a_shorter_ram_state(self):
++        # RAM only: a file of those 100 tokens would be removed when slot 1's own conversation (which starts with them) is written
++        e = self.engine(parallel=3, INK_TEST_RESTORE_SHARED_FAILS="1", **self.PARK)
++        e.run(1, ROOT, pin=128)
++        e.run(2, P[:100] + [8], max_new=1)
++        e.run(2, seq(91, 101))                                             # parks 100 tokens of P
++        r = e.run(1, SUB1, pin=192)
++        self.assertEqual(r["tokens"], self.cold(SUB1))
++        self.assertEqual(r["reuse"], 100)
++        self.assertEqual(parked_length(e), 100)
++
++    def test_a_failed_restore_with_the_switch_off_reads_what_v0_2_29_reads(self):
++        e = self.engine(parallel=2, copy=False, INK_TEST_RESTORE_SHARED_FAILS="1")
++        e.run(0, ROOT, pin=128)
++        r = e.run(0, SUB2, pin=128)                                        # the exact pin: v0.2.29 restores it; the backend refuses
++        self.assertEqual(r["tokens"], self.cold(SUB2))
++        self.assertEqual(r["reuse"], 0)
++
++    # m3
++    def test_a_copy_parks_the_conversation_it_overwrites_first(self):
++        for disk in (False, True):
++            with self.subTest(disk=disk):
++                env = {"INK_TEST_CONV_DIR": os.path.join(self.dir, "m3_%d" % disk)} if disk else dict(self.PARK)
++                e = self.engine(parallel=3, **env)
++                e.run(0, ROOT, pin=128)
++                e.run(1, P[:90] + [5], max_new=1)                          # slot 1's conversation: its checkpoint (90 tokens of P) is a prefix of the prompt below
++                r = e.run(1, SUB1, pin=192)
++                self.assertEqual(r["reuse"], 128)
++                self.assertEqual(r["tokens"], self.cold(SUB1))
++                if not disk:
++                    self.assertEqual(len(e.log("slot 1: conversation of 90 tokens parked in host RAM")), 1)
++                    self.assertLess(min(i for i, l in enumerate(e.err) if "parked in host RAM" in l), min(i for i, l in enumerate(e.err) if "prefix copy slot=1" in l))
++                else:
++                    self.assertEqual(len([f for f in os.listdir(env["INK_TEST_CONV_DIR"]) if f.endswith(".inc")]), 1)
++                back = P[:90] + [5] + seq(50, 30)                          # the old conversation continues in another slot
++                r = e.run(2, back)
++                self.assertEqual(r["reuse"], 90)
++                self.assertEqual(r["tokens"], self.cold(back))
++
++    def test_a_late_copy_parks_the_conversation_it_overwrites_once(self):
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK, **self.PARK)
++        e.run(1, P[:90] + [5], max_new=1)
++        e.submit(0, P + seq(2, 640), pin=128, max_new=1)
++        b = e.submit(1, SUB1, pin=192, max_new=12)
++        self.assertEqual(b["reuse"], 90)                                   # admission: the slot's own checkpoint
++        e.wait(0, 1)
++        self.assertEqual(b["tokens"], self.cold(SUB1))
++        self.assertEqual(len(e.copies()), 1)
++        self.assertEqual(len(e.log("conversation of 90 tokens parked in host RAM")), 1)
++        self.assertLess(min(i for i, l in enumerate(e.err) if "parked in host RAM" in l), min(i for i, l in enumerate(e.err) if "prefix copy slot=1" in l))
++
++
++class ResetAndCancel(Base):
++    def test_a_reset_source_is_not_copied(self):
++        e = self.engine(parallel=3)
++        e.run(0, ROOT, pin=128)
++        e.reset(0)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_reset_destination_still_copies(self):
++        e = self.engine(parallel=3)
++        e.run(0, ROOT, pin=128)
++        e.run(1, seq(22, 90))
++        e.reset(1)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 128)
++        self.assertEqual(len(e.copies()), 1)
++
++    def test_a_reset_copy_is_not_a_source_either(self):
++        e = self.engine(parallel=3)
++        e.run(0, ROOT, pin=128)
++        e.run(1, SUB1, pin=192)                                            # slot 1 holds a copy
++        e.reset(0)
++        e.reset(1)
++        self.check(e.run(2, SUB2, pin=192), SUB2, 0)
++        self.assertEqual(len(e.copies()), 1)                               # only the first copy
++
++    def test_a_source_cancelled_before_its_checkpoint_is_not_copied(self):
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK)
++        e.submit(0, P + seq(2, 700), pin=512, max_new=1)
++        e.stop(0)
++        e.wait(0)
++        self.check(e.run(1, SUB1, pin=192), SUB1, 0)
++        self.assertEqual(e.copies(), [])
++
++    def test_a_source_cancelled_after_its_checkpoint_gives_the_cold_answer_either_way(self):
++        e = self.engine(parallel=3, step_us=3000)
++        e.submit(0, ROOT, pin=128, max_new=200)
++        while not e.slot[0]["tokens"]:
++            e.pump()
++        e.stop(0)
++        e.wait(0)
++        r = e.run(1, SUB1, pin=192)
++        self.assertEqual(r["tokens"], self.cold(SUB1))
++        self.assertEqual(len(e.copies()), 1 if r["reuse"] else 0)
++        self.assertIn(r["reuse"], (0, 128))
++
++    def test_a_destination_cancelled_after_the_late_copy_is_a_clean_resident_stream(self):
++        e = self.engine(parallel=2, step_us=20000, min_slot=CHUNK)
++        e.submit(0, P + seq(2, 640), pin=128, max_new=1)
++        e.submit(1, SUB1 + seq(23, 400), pin=192, max_new=12)
++        deadline = time.time() + 20
++        while not e.copies() and time.time() < deadline:
++            e.pump()
++        self.assertEqual(len(e.copies()), 1)
++        e.stop(1)
++        e.wait(0, 1)
++        again = SUB1 + seq(24, 50)
++        r = e.run(1, again, pin=192)
++        self.assertEqual(r["tokens"], self.cold(again))
++        self.assertGreaterEqual(r["reuse"], 128)
++
++
++def write_png(path, w, h, seed):
++    raw = b""
++    for y in range(h):
++        raw += b"\x00" + bytes(((x * 7 + y * 13 + seed * 29) % 256) for x in range(w) for _ in range(3))
++
++    def chunk(t, d):
++        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", zlib.crc32(t + d) & 0xFFFFFFFF)
++    with open(path, "wb") as f:
++        f.write(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0)) + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
++
++
++def write_vision_folder(d):
++    """The folder of test_shared_prefix.py: config.json + one safetensors with the required tensor names; the mock backend reads the pictures."""
++    with open(os.path.join(d, "config.json"), "w") as f:
++        json.dump({"vision_config": {"hidden_size": 16, "num_hidden_layers": 1, "num_attention_heads": 2, "native_patch_size": 20,
++                                    "spatial_merge_size": 2, "posemb_grid_size": 4, "projection_hidden_dim": 16, "text_hidden_size": 8}}, f)
++    names = ["model.visual.backbone.embeddings.patch_embedding.weight", "model.visual.backbone.embeddings.position_embedding",
++             "model.visual.backbone.embeddings.class_embedding", "model.visual.backbone.embeddings.cls_position_embedding",
++             "model.visual.backbone.ln_pre.weight", "model.visual.proj_in.weight", "model.visual.proj_out.weight"]
++    hdr = {n: {"dtype": "F32", "shape": [1], "data_offsets": [4 * i, 4 * i + 4]} for i, n in enumerate(names)}
++    raw = json.dumps(hdr).encode()
++    raw += b" " * ((8 - len(raw) % 8) % 8)
++    with open(os.path.join(d, "model.safetensors"), "wb") as f:
++        f.write(struct.pack("<Q", len(raw)) + raw + b"\x00" * (4 * len(names)))
++
++
++PAD, PIC_ROWS = 60, 6               # the mock's picture token, and the rows an 80 x 120 picture expands to
++
++
++def npseq(seed, n):
++    """seq without the picture token: each PAD in a prompt with pictures is a placeholder."""
++    return [x if x != PAD else 59 for x in seq(seed, n)]
++
++
++PN = npseq(1, 128)
++ROOTN = PN + npseq(2, 70)
++
++
++class Pictures(Base):
++    """The pinned prefix is text.  A picture's pad rows carry a hash of the embedding (upstream), so ids equal to a text prompt's are still other K/V."""
++
++    @classmethod
++    def setUpClass(cls):
++        cls.dir = tempfile.mkdtemp(prefix="inkcopypic")
++        cls.vision = os.path.join(cls.dir, "vision")
++        os.mkdir(cls.vision)
++        write_vision_folder(cls.vision)
++        cls.pic = {}
++        for name, seed in (("a", 1), ("b", 2)):
++            cls.pic[name] = os.path.join(cls.dir, name + ".png")
++            write_png(cls.pic[name], 80, 120, seed)
++
++    @classmethod
++    def tearDownClass(cls):
++        shutil.rmtree(cls.dir, ignore_errors=True)
++
++    def vengine(self, parallel=3):
++        return self.engine(parallel=parallel, INK_TEST_VISION=self.vision)
++
++    def vcold(self, ids, images):
++        return self.cold(ids, images=images, INK_TEST_VISION=self.vision)
++
++    def test_a_text_source_with_the_same_ids_as_a_picture_is_never_copied_into_a_picture_prompt(self):
++        head = npseq(25, 100)
++        tail = npseq(26, 150)
++        text_root = head + [PAD] * PIC_ROWS + tail                         # the pad ids typed as text: the pin of 128 covers them
++        pic_prompt = head + [PAD] + tail
++        for pic in ("a", "b"):
++            with self.subTest(picture=pic):
++                e = self.vengine()
++                e.run(0, text_root, pin=128)
++                r = e.run(1, pic_prompt, pin=128, images=[self.pic[pic]])
++                self.assertEqual(r["tokens"], self.vcold(pic_prompt, [self.pic[pic]]))
++                self.assertLess(r["reuse"], len(head) + 1, "no K/V of the text pad rows may stand in for the picture's")
++                self.assertEqual(e.copies(), [])
++
++    def test_a_picture_prompt_is_not_a_source_for_the_same_ids_without_it(self):
++        head = npseq(25, 100)
++        tail = npseq(26, 150)
++        text = head + [PAD] * PIC_ROWS + tail
++        e = self.vengine()
++        e.run(0, head + [PAD] + tail, pin=128, images=[self.pic["a"]])
++        r = e.run(1, text, pin=128)
++        self.assertEqual(r["tokens"], self.vcold(text, []))
++        self.assertLess(r["reuse"], len(head) + 1)
++        self.assertEqual(e.copies(), [])
++
++    def test_the_same_chat_with_another_picture_reads_the_picture_again_and_matches_cold(self):
++        head, tail = npseq(27, 40), npseq(28, 20)
++        e = self.vengine()
++        for pic in ("a", "b", "a"):
++            r = e.run(0, head + [PAD] + tail, images=[self.pic[pic]])
++            self.assertEqual(r["tokens"], self.vcold(head + [PAD] + tail, [self.pic[pic]]))
++        self.assertEqual(e.copies(), [])
++
++    def test_a_picture_after_the_pinned_text_uses_the_copy_and_matches_cold(self):
++        e = self.vengine()
++        e.run(0, ROOTN, pin=128)
++        prompt = PN + [PAD] + npseq(29, 40)                                # the picture starts at 128, where the pin ends
++        for i, pic in enumerate(("a", "b"), 1):
++            with self.subTest(picture=pic):
++                r = e.run(1, prompt, pin=128, images=[self.pic[pic]])
++                self.assertEqual(r["tokens"], self.vcold(prompt, [self.pic[pic]]))
++                self.assertEqual(r["reuse"], 128)
++                self.assertEqual(len(e.copies()), i)
++                e.run(1, npseq(30, 100))                                   # wipe slot 1 so the next picture starts from nothing
++
++    def test_a_pin_before_the_picture_of_the_source_is_a_text_only_snapshot_that_serves_both_pictures(self):
++        head = npseq(35, 100)
++        source = head + [PAD] + npseq(36, 100)
++        e = self.vengine()
++        e.run(0, source, pin=64, images=[self.pic["a"]])                   # the pin (64) ends before its picture (100): a text snapshot of 64 rows
++        for pic in ("a", "b"):
++            with self.subTest(picture=pic):
++                prompt = head + [PAD] + npseq(37, 30)
++                r = e.run(1, prompt, pin=64, images=[self.pic[pic]])
++                self.assertEqual(r["tokens"], self.vcold(prompt, [self.pic[pic]]))
++                self.assertEqual(r["reuse"], 64)
++                e.run(1, npseq(38, 100))
++        text = head[:70] + npseq(39, 30)
++        r = e.run(2, text, pin=64)
++        self.assertEqual(r["tokens"], self.vcold(text, []))
++        self.assertEqual(r["reuse"], 64)
++
++    def test_a_parked_picture_conversation_is_not_given_to_the_copy_path(self):
++        head = npseq(31, 30)
++        e = self.engine(parallel=3, INK_TEST_VISION=self.vision, INK_TEST_SLOT_CACHE_MIB="64")
++        e.run(0, ROOTN, pin=128)
++        e.run(1, head + [PAD] + npseq(32, 20), images=[self.pic["a"]], max_new=1)
++        e.run(1, npseq(33, 90))                                              # the picture conversation is parked
++        same_ids = head + [PAD] + npseq(32, 20) + npseq(34, 10)
++        r = e.run(2, same_ids, images=[self.pic["b"]])                     # same ids, another picture: never the parked state
++        self.assertEqual(r["tokens"], self.vcold(same_ids, [self.pic["b"]]))
++        self.assertEqual(r["reuse"], 0)
++        self.assertEqual(e.copies(), [])
++
++
++if __name__ == "__main__":
++    unittest.main()

@@ -1,0 +1,32 @@
+From ed0e237ff547aa38af68a2a07285d1bbd0284b0d Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 00:06:08 -0500
+Subject: [PATCH 02/56] metal: split single-row attention into 64 groups below
+ the crossover
+
+Partition single-row attention below the stock split-K crossover (64
+threadgroups, not 24), sharing cache loads across three query heads.
+FP32 merge order changes.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++3.98% (SE 0.24).
+
+Candidate: astra-008-split-single-row-attn
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 1dbd7acb5..2b8e8fc65 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2009,7 +2009,7 @@ struct InkMetalRunner {
+                         int max_p = 0;
+                         for (int m = 0; m < M; ++m) if (step.pos[m] > max_p) max_p = step.pos[m];
+                         const int splitk_min_p = is_apple10 ? 64 : 256;
+-                        if (M <= 32 && max_p >= splitk_min_p) {
++                        if (M == 1 || (M <= 32 && max_p >= splitk_min_p)) {
+                             mtl::Dispatch d1;
+                             d1.p = kv_is_fp8 ? &p_relpos_gqa_splitk_fp8 : &p_relpos_gqa_splitk;
+                             d1.grid[0] = (uint32_t)M; d1.grid[1] = (uint32_t)c.n_kv; d1.grid[2] = 8u; d1.tg[0] = 128;

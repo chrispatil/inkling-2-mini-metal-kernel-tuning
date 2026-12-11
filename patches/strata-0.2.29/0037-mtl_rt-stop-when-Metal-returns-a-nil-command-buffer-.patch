@@ -1,0 +1,76 @@
+From 674cec808b12627cce0438502b4ab87ee60bdc03 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 09:20:03 -0500
+Subject: [PATCH 37/56] mtl_rt: stop when Metal returns a nil command buffer or
+ encoder
+
+A nil encoder silently does nothing, so a step could be reported done
+with nothing, or half of its two parts, run. Check them; run_graph_head
+now creates and checks both parts before committing either.
+No speed change intended; measured flat within noise.
+
+Candidate: fable-023-commit-nil-checks
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ engine/metal/src/mtl_rt.mm | 23 +++++++++++++++++++++--
+ 1 file changed, 21 insertions(+), 2 deletions(-)
+
+diff --git a/engine/metal/src/mtl_rt.mm b/engine/metal/src/mtl_rt.mm
+index 1d6fc88ee..8f566d4b2 100644
+--- a/engine/metal/src/mtl_rt.mm
++++ b/engine/metal/src/mtl_rt.mm
+@@ -586,6 +586,16 @@ static void encode(id<MTLComputeCommandEncoder> enc, const Dispatch& d) {
+     }
+ }
+ 
++// A command queue can return no command buffer, and a command buffer no encoder. Messages to a nil encoder do nothing,
++// so the buffer would be committed empty and complete without error: a step that ran nothing, or only one of its two
++// parts, would count as done. Stop the process instead, as for a command buffer that failed.
++static void require_encoder(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
++    if (cb != nil && enc != nil) return;
++    std::fprintf(stderr, "mtl: no %s for a compute step (Metal returned nil); nothing of the step was committed\n",
++                 cb == nil ? "command buffer" : "compute encoder");
++    std::exit(5);
++}
++
+ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d, id<MTLComputePipelineState> __strong & cur_pso) {
+     require_fit(*d.p, d.tg[0] * d.tg[1] * d.tg[2], "flat-dispatch");
+     id<MTLComputePipelineState> next_pso = P(d.p);
+@@ -620,6 +630,7 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++        require_encoder(cb, enc);
+         id<MTLComputePipelineState> cur_pso = nil;
+         for (size_t i = 0; i < count; ++i) {
+             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -651,6 +662,7 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
+     @autoreleasepool {
+         id<MTLCommandBuffer> cb = [impl_->q commandBufferWithUnretainedReferences];
+         id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++        require_encoder(cb, enc);
+         const size_t nd = std::min(count, ds.size());
+         for (size_t i = 0; i < nd; ++i) {
+             if (i > 0 && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+@@ -680,11 +692,18 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
+     if (cut == 0 || cut == ds.size()) return run_graph(ds);
+     impl_->commit_residency_if_dirty();
+     @autoreleasepool {
++        // Both command buffers and both encoders exist before anything is encoded or committed, so a step is never
++        // left with one part run and the other missing.
+         id<MTLCommandBuffer> part[2];
++        id<MTLComputeCommandEncoder> penc[2];
+         for (int s = 0; s < 2; ++s) {
+-            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
+             part[s] = [impl_->q commandBufferWithUnretainedReferences];
+-            id<MTLComputeCommandEncoder> enc = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++            penc[s] = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++        }
++        for (int s = 0; s < 2; ++s) require_encoder(part[s], penc[s]);
++        for (int s = 0; s < 2; ++s) {
++            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
++            id<MTLComputeCommandEncoder> enc = penc[s];
+             for (size_t i = begin; i < end; ++i) {
+                 if (i > begin && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
+                 encode(enc, ds[i]);

@@ -1,0 +1,237 @@
+From 36ab55fa77507cf690c4d35f51a0e62a0707300e Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Wed, 25 Nov 2026 17:24:41 -0500
+Subject: [PATCH 08/56] metal: cooperative GEMV for packed BF16 router and
+ controller-down
+
+128 threads share one row with four partial sums for the losslessly
+packed BF16 weights, keeping FP32 widening and the half-width
+gain/forget loads.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++1.13% (SE 0.06), decode (10k context) +1.20% (SE 0.12).
+
+Candidate: astra-020-coop-lossless-bf16-views
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ .../src/inkling2/metal/ink_metal_codecs.metal | 16 ++++++++
+ engine/src/inkling2/metal/ink_metal_common.h  | 38 ++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_ops.metal | 33 +++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 40 ++++++++++++++++---
+ 4 files changed, 121 insertions(+), 6 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_codecs.metal b/engine/src/inkling2/metal/ink_metal_codecs.metal
+index 66617f215..44f9da0bc 100644
+--- a/engine/src/inkling2/metal/ink_metal_codecs.metal
++++ b/engine/src/inkling2/metal/ink_metal_codecs.metal
+@@ -1187,6 +1187,22 @@ kernel void ink_linear_f32_mm(
+ }
+ 
+ // --- F32 Linear (exact FP32! 2D grid ((N+3)/4, (M+3)/4) for M=1..127 -> saturates all 40 cores!)
++kernel void ink_exact_bf16_f32_mv1(
++    device const ushort* W [[buffer(0)]], device const float* X [[buffer(1)]],
++    device float* Y [[buffer(2)]], constant int& N [[buffer(3)]], constant int& K [[buffer(4)]],
++    constant int& M [[buffer(5)]], uint row [[threadgroup_position_in_grid]],
++    uint tid [[thread_index_in_threadgroup]]) {
++    threadgroup float partial[4];
++    device const ushort4* w = (device const ushort4*)(W + size_t(row) * K);
++    device const float4* x = (device const float4*)X;
++    float a = 0.0f;
++    for (int k = int(tid); k < K/4; k += 128) a += dot(bf16x4_to_f32(w[k]), x[k]);
++    const float p = simd_sum(a);
++    if ((tid & 31) == 0) partial[tid >> 5] = p;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid == 0) Y[row] = ((partial[0] + partial[1]) + partial[2]) + partial[3];
++}
++
+ kernel void ink_linear_f32(
+     device const float* W [[buffer(0)]],
+     device const float* X [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_common.h b/engine/src/inkling2/metal/ink_metal_common.h
+index df67a681e..56d244962 100644
+--- a/engine/src/inkling2/metal/ink_metal_common.h
++++ b/engine/src/inkling2/metal/ink_metal_common.h
+@@ -107,6 +107,7 @@ struct InkTensorInfo {
+     std::vector<int64_t> shape;
+     uint64_t off = 0;    // relative to Section 1
+     uint64_t bytes = 0;
++    mtl::Buffer exact_bf16;  // optional lossless view, immutable after model load
+     int64_t rows() const { return shape.size() > 1 ? shape[0] : 1; }
+     int64_t cols() const { return shape.empty() ? 0 : shape.back(); }
+ };
+@@ -763,7 +764,44 @@ struct InkMetalModel {
+ 
+     // Pre-stack cross-pass message queries, pre-orient ShortConv static weights [C, 4] lag3..lag0,
+     // and zero-pad rel_logits_proj [16, 1024] -> [16, 1025] (col 1024 = 0.0f) once at load time!
++    // Materialize a read-only narrow view only when every weight round-trips exactly.
++    void prepare_exact_linear_views(mtl::Context& cx) {
++        auto prepare = [&](const std::string& key) {
++            auto it = man.T.find(key);
++            if (it == man.T.end()) return;
++            auto& t = it->second;
++            if (t.fmt != FMT_F32 || t.shape.size() != 2 || t.rows() <= 0 || t.cols() <= 0 ||
++                t.cols() % 4 != 0 || t.bytes % 4 || t.off > sec1_bytes || t.bytes > sec1_bytes - t.off ||
++                t.bytes / 4 / t.cols() != uint64_t(t.rows()) || t.bytes / 4 % t.cols()) return;
++            const uint8_t* src = base + sec1_off + t.off;
++            const size_t n = t.bytes / 4;
++            uint32_t lo = 0, bits;
++            for (size_t k = 0; k < n; ++k) {
++                std::memcpy(&bits, src + 4*k, 4);
++                lo |= bits;
++            }
++            if (lo & 0xffffu) return;
++            auto b = cx.alloc(n * sizeof(uint16_t));
++            if (!b.ptr) return;
++            auto* dst = b.as<uint16_t>();
++            for (size_t k = 0; k < n; ++k) {
++                std::memcpy(&bits, src + 4*k, 4);
++                dst[k] = uint16_t(bits >> 16);
++            }
++            t.exact_bf16 = std::move(b);
++        };
++        for (int ip = 0; ip < man.c.n_phys; ++ip) {
++            const std::string p = "model.llm.layers." + std::to_string(ip) + ".";
++            for (const char* name : {"mlp.gate.weight", "attn.attn_sink_proj.weight",
++                                     "attn.k_sconv.weight_proj", "attn.v_sconv.weight_proj"}) prepare(p + name);
++            for (const char* ctrl : {"attn", "k", "v", "mlp"})
++                for (const char* weight : {"down_weight", "gain_weight", "forget_weight"})
++                    prepare(p + "controllers." + ctrl + "." + weight);
++        }
++    }
++
+     void prepare_preoriented_tables(mtl::Context& cx) {
++        prepare_exact_linear_views(cx);
+         const int D = man.c.hidden;
+         const int core_len = man.c.core_end - man.c.core_start;
+ 
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 6fde12025..391fac517 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -439,6 +439,39 @@ kernel void ink_ctrl_gf_64(
+     }
+ }
+ 
++kernel void ink_ctrl_gf_exact_bf16(
++    device const float* cur_buf  [[buffer(0)]],
++    device const float* msg_buf  [[buffer(1)]],
++    device const float* gate_buf [[buffer(2)]],  // [M, 64]
++    device const ushort* w_gain   [[buffer(3)]],  // [2304, 64]
++    device const ushort* w_forget [[buffer(4)]],  // [2304, 64]
++    device float* out_buf        [[buffer(5)]],  // [M, 2304]
++    uint2 tgp [[threadgroup_position_in_grid]],
++    uint tid  [[thread_index_in_threadgroup]]) {
++    threadgroup float g_sh[64];
++    const int m = int(tgp.y);
++    if (tid < 64) g_sh[tid] = gate_buf[(size_t)m * 64 + tid];
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++
++    const int local_row = int(tid >> 4);   // 0..15
++    const int k4 = int(tid & 15u);         // 0..15 -> 4 floats each = 64 floats total!
++    const int d = int(tgp.x) * 16 + local_row;
++    if (d >= INK_D) return;
++    const float4 gv = float4(g_sh[4 * k4], g_sh[4 * k4 + 1], g_sh[4 * k4 + 2], g_sh[4 * k4 + 3]);
++    float sg = dot(as_type<float4>(uint4(((device const ushort4*)(w_gain + (size_t)d * 64))[k4]) << 16), gv);
++    float sf = dot(as_type<float4>(uint4(((device const ushort4*)(w_forget + (size_t)d * 64))[k4]) << 16), gv);
++    // 16-lane butterfly reduction within half-simdgroup (zero barriers!)
++    sg += simd_shuffle_xor(sg, ushort(1)); sf += simd_shuffle_xor(sf, ushort(1));
++    sg += simd_shuffle_xor(sg, ushort(2)); sf += simd_shuffle_xor(sf, ushort(2));
++    sg += simd_shuffle_xor(sg, ushort(4)); sf += simd_shuffle_xor(sf, ushort(4));
++    sg += simd_shuffle_xor(sg, ushort(8)); sf += simd_shuffle_xor(sf, ushort(8));
++    if (k4 == 0) {
++        const size_t idx = (size_t)m * INK_D + d;
++        out_buf[idx] = (1.0f - tanh(clamp(sf, -15.0f, 15.0f))) * cur_buf[idx]
++                     + tanh(clamp(sg, -15.0f, 15.0f)) * msg_buf[idx];
++    }
++}
++
+ // Simple RMSNorm: out[m, d] = x[m, d] * rsqrt(mean(x^2) + eps) * w[d]
+ kernel void ink_rms_norm(
+     device const float* x_in  [[buffer(0)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 10f5323eb..e92e4d250 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -156,6 +156,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_bf16_one_row;
+     mtl::Pipeline p_lin_q8_mv1, p_lin_q8_mv, p_lin_q8_mm8, p_lin_q8_mm;
+     mtl::Pipeline p_lin_f32, p_lin_f32_mm, p_lin_f32_exact_mm;
++    mtl::Pipeline p_linear_exact_bf16, p_ctrl_gf_exact_bf16;
+     mtl::Pipeline p_lin_sk[9], p_lin_sk5_mm8, p_lin_sk6_mm8;
+     mtl::Pipeline p_unemb_argmax_q8, p_unemb_argmax_bf16, p_unemb_argmax_sk6, p_argmax_part;
+     mtl::Pipeline p_unemb_argmax_m_q8, p_unemb_argmax_m_bf16, p_unemb_argmax_m_sk6, p_argmax_part_m;
+@@ -321,6 +322,8 @@ struct InkMetalRunner {
+         p_lin_q8_mm8   = cx->pipeline(lib_codecs, "ink_linear_q8row_mm8");
+         p_lin_q8_mm    = cx->pipeline(lib_codecs, "ink_linear_q8row_mm");
+         p_lin_f32      = cx->pipeline(lib_codecs, "ink_linear_f32");
++        p_linear_exact_bf16 = cx->pipeline(lib_codecs, "ink_exact_bf16_f32_mv1");
++        p_ctrl_gf_exact_bf16 = cx->pipeline(lib_ops, "ink_ctrl_gf_exact_bf16");
+         p_lin_f32_mm   = cx->pipeline(lib_codecs, "ink_linear_f32_mm");
+         p_lin_f32_exact_mm = cx->pipeline(lib_codecs, "ink_linear_f32_exact_mm");
+         p_unemb_argmax_q8   = cx->pipeline(lib_codecs, "ink_unembed_argmax_q8row");
+@@ -1242,12 +1245,35 @@ struct InkMetalRunner {
+         ds.push_back(std::move(d));
+     }
+ 
++    void select_ctrl_gf(const std::string& prefix, int M, mtl::Dispatch& d,
++                        mtl::Arg& gain, mtl::Arg& forget) {
++        const auto& g = mod->man.get(prefix + ".gain_weight");
++        const auto& f = mod->man.get(prefix + ".forget_weight");
++        if (!m5.active && M == 1 && g.exact_bf16.ptr && f.exact_bf16.ptr) {
++            d.p = &p_ctrl_gf_exact_bf16;
++            gain = mtl::Arg::B(g.exact_bf16); forget = mtl::Arg::B(f.exact_bf16);
++        } else {
++            d.p = &p_ctrl_gf_64;
++            const size_t off = mod->sec1_off - mod->sec1_map_off;
++            gain = mtl::Arg::B(mod->sec1_buf, off + g.off);
++            forget = mtl::Arg::B(mod->sec1_buf, off + f.off);
++        }
++    }
++
+     void push_trunk_linear(std::vector<mtl::Dispatch>& ds, const std::string& name,
+                            const mtl::Arg& x_arg, const mtl::Arg& y_arg, int M, int N_override = -1,
+                            bool barrier = true, bool exact_f32 = false) {
+         const auto& ti = mod->man.get(name);
+         const int N = N_override > 0 ? N_override : (int)ti.rows();
+         const int K = (int)ti.cols();
++        if (!m5.active && M == 1 && N <= 128 && K >= 1024 && (K % 4 == 0) && ti.exact_bf16.ptr) {
++            mtl::Dispatch d;
++            d.p = &p_linear_exact_bf16; d.barrier = barrier;
++            d.grid[0] = (uint32_t)N; d.tg[0] = 128;
++            d.args = {mtl::Arg::B(ti.exact_bf16), x_arg, y_arg, mtl::Arg::V(N), mtl::Arg::V(K), mtl::Arg::V(M)};
++            ds.push_back(std::move(d));
++            return;
++        }
+         push_linear(ds, ti, mod->tw(name), x_arg, y_arg, N, K, M, barrier, exact_f32);
+     }
+ 
+@@ -1675,10 +1701,11 @@ struct InkMetalRunner {
+                         const size_t goff = (size_t)j * (size_t)M * c.gate_rank * 4;
+                         mtl::Dispatch d;
+                         d.barrier = (j == 0);
+-                        d.p = &p_ctrl_gf_64; d.grid[0] = 144; d.grid[1] = (uint32_t)M; d.tg[0] = 256;
++                        mtl::Arg gain, forget;
++                        select_ctrl_gf(p + ".controllers." + cnames[j], M, d, gain, forget);
++                        d.grid[0] = 144; d.grid[1] = (uint32_t)M; d.tg[0] = 256;
+                         d.args = {mtl::Arg::B(b_in3, src_off), mtl::Arg::B(b_msgs, moff), mtl::Arg::B(b_ctrl_gate, goff),
+-                                  mod->tw(p + ".controllers." + cnames[j] + ".gain_weight"),
+-                                  mod->tw(p + ".controllers." + cnames[j] + ".forget_weight"),
++                                  gain, forget,
+                                   mtl::Arg::B(b_cat, dst_off)};
+                         ds.push_back(std::move(d));
+                     }
+@@ -2204,10 +2231,11 @@ struct InkMetalRunner {
+                 } else {
+                     push_trunk_linear(ds, p + ".controllers.mlp.down_weight", mtl::Arg::B(b_cat), mtl::Arg::B(b_ctrl_gate), M);
+                     mtl::Dispatch d;
+-                    d.p = &p_ctrl_gf_64; d.grid[0] = 144; d.grid[1] = (uint32_t)M; d.tg[0] = 256;
++                    mtl::Arg gain, forget;
++                    select_ctrl_gf(p + ".controllers.mlp", M, d, gain, forget);
++                    d.grid[0] = 144; d.grid[1] = (uint32_t)M; d.tg[0] = 256;
+                     d.args = {mtl::Arg::B(b_mlp_in), mtl::Arg::B(b_msgs, (size_t)3 * M_stride * 4), mtl::Arg::B(b_ctrl_gate),
+-                              mod->tw(p + ".controllers.mlp.gain_weight"),
+-                              mod->tw(p + ".controllers.mlp.forget_weight"),
++                              gain, forget,
+                               mtl::Arg::B(b_mlp_in)};
+                     ds.push_back(std::move(d));
+                     mtl::Dispatch dn;

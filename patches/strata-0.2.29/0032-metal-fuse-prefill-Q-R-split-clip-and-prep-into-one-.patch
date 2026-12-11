@@ -1,0 +1,209 @@
+From 3e802b8e9de421c79f1f191d94d7a64992cca6af Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 16:47:36 -0500
+Subject: [PATCH 32/56] metal: fuse prefill Q/R split, clip and prep into one
+ kernel
+
+Three kernels become one for single-slot MPP prefill, removing 96
+dispatches per chunk and the FP32 intermediates. Same clip, norm and
+scale arithmetic.
+Measured (M3 Max, vs. the previous patch): prefill (10k) +0.67% (SE
+0.01). Also decode (10k context) -0.67% (SE 0.26).
+
+Candidate: neon-030-mpp-fuse-qrsg-clip-prep
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_mpp.metal | 55 ++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  | 56 +++++++++++++------
+ 2 files changed, 93 insertions(+), 18 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_mpp.metal b/engine/src/inkling2/metal/ink_metal_mpp.metal
+index bcb33eeec..59f5df25a 100644
+--- a/engine/src/inkling2/metal/ink_metal_mpp.metal
++++ b/engine/src/inkling2/metal/ink_metal_mpp.metal
+@@ -943,6 +943,61 @@ struct InkMppAttnArgs {
+     int pad;
+ };
+ 
++// Fused split_qrsg + qr_clip_tau + prep_qr for single-slot MPP prefill!
++// Reads b_mpp_tmp_out [M, 6552], writes b_mpp_qh [24, M_pad, 128] half, b_mpp_rh [24, M_pad, 16] half,
++// b_sinks [M, 24] float, and b_gate_attn [M, 24, 128] float (eliminates b_q & b_r FP32 traffic + 2 launches/visit).
++// grid (M_pad, 24, 1), 128 threads
++kernel void ink_mpp_qrsg_clip_prep(
++    device const float* src     [[buffer(0)]],  // [M, 6552]
++    device const float* q_scale [[buffer(1)]],  // [24, 128]
++    device const float* r_scale [[buffer(2)]],  // [24, 16]
++    device const int* pos_buf   [[buffer(3)]],  // [M]
++    device half* q_h            [[buffer(4)]],  // [24, M_pad, 128]
++    device half* r_h            [[buffer(5)]],  // [24, M_pad, 16]
++    device float* s_out         [[buffer(6)]],  // [M, 24]
++    device float* g_out         [[buffer(7)]],  // [M, 24, 128]
++    constant int& M             [[buffer(8)]],
++    constant int& M_pad         [[buffer(9)]],
++    constant int& is_swa        [[buffer(10)]],
++    constant float& attn_scale  [[buffer(11)]],
++    uint2 tgp [[threadgroup_position_in_grid]],
++    uint tid  [[thread_index_in_threadgroup]]) {
++    threadgroup float sh[4];
++    const int m = int(tgp.x), h = int(tgp.y);
++    if (m >= M) {
++        q_h[((size_t)h * M_pad + m) * 128 + tid] = half(0.0f);
++        if (tid < 16u) r_h[((size_t)h * M_pad + m) * 16 + tid] = half(0.0f);
++        return;
++    }
++    device const float* row = src + (size_t)m * 6552;
++    const float tau = is_swa ? 1.0f : (1.0f + 0.1f * log(max(1.0f, float(pos_buf[m] + 1) * (1.0f / 8192.0f))));
++
++    // 1. Q head [128]: exact scale + L2 clip + tau + attn_scale -> half
++    const float qv = row[(size_t)h * 128 + tid] * q_scale[h * 128 + tid];
++    const float qs = simd_sum(qv * qv);
++    if ((tid & 31u) == 0u) sh[tid >> 5] = qs;
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    const float qss = ((sh[0] + sh[1]) + sh[2]) + sh[3];
++    const float qfac = min(1.0f, 22.627416997969522f / (sqrt(qss) + 1e-6f)) * tau;
++    q_h[((size_t)h * M_pad + m) * 128 + tid] = half((qv * qfac) * attn_scale);
++
++    // 2. R head [16] (lanes 0..15): exact scale + L2 clip + tau -> half
++    if (tid < 16u) {
++        const float rv = row[3072 + (size_t)h * 16 + tid] * r_scale[h * 16 + tid];
++        float rss = rv * rv;
++        rss += simd_shuffle_xor(rss, ushort(1));
++        rss += simd_shuffle_xor(rss, ushort(2));
++        rss += simd_shuffle_xor(rss, ushort(4));
++        rss += simd_shuffle_xor(rss, ushort(8));
++        const float rfac = min(1.0f, 8.0f / (sqrt(rss) + 1e-6f)) * tau;
++        r_h[((size_t)h * M_pad + m) * 16 + tid] = half(rv * rfac);
++    }
++
++    // 3. Sink [1] + Gate [128]
++    if (tid == 0u) s_out[(size_t)m * 24 + h] = row[3456 + h];
++    g_out[((size_t)m * 24 + h) * 128 + tid] = row[3480 + (size_t)h * 128 + tid];
++}
++
+ // Pre-transpose Q [M, 24, 128] F32 -> Q_h [24, M_pad, 128] half (pre-scaled by 1/sqrt(128))
+ // and R [M, 24, 16] F32 -> R_h [24, M_pad, 16] half
+ // grid (M_pad, 24, 1), 128 threads
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index d3bfa17b2..c4df04da3 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -142,7 +142,7 @@ struct InkMetalRunner {
+     mtl::Pipeline p_mpp_moe_gu_dir[3][5], p_mpp_moe_dn_dir[3][5];
+     // [codec: 0=sf4, 1=mx8, 2=gen][bucket: 0=8, 1=16, 2=32, 3=64, 4=128]
+     mtl::Pipeline p_mpp_moe_gu_dbuf[3][5], p_mpp_moe_dn_dbuf[3][5];
+-    mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf_v2, p_mpp_relpos_gqa_pf64;
++    mtl::Pipeline p_mpp_moe_combine, p_mpp_prep_qr, p_mpp_qrsg_clip_prep, p_mpp_relpos_gqa_pf, p_mpp_relpos_gqa_pf_v2, p_mpp_relpos_gqa_pf64;
+     mtl::Pipeline p_moe_gu_sf4_shfl, p_moe_dn_sf4_shfl, p_gguf_row_dot_test;
+     mtl::Pipeline p_moe_gu_rco[6], p_moe_dn_rco[6];
+     uint8_t layer_rco_gu_mask[24]{}, layer_rco_dn_mask[24]{};
+@@ -843,6 +843,7 @@ struct InkMetalRunner {
+             }
+             p_mpp_moe_combine    = cx->pipeline(lib_mpp, "ink_mpp_moe_combine");
+             p_mpp_prep_qr        = cx->pipeline(lib_mpp, "ink_mpp_prep_qr");
++            p_mpp_qrsg_clip_prep = cx->pipeline(lib_mpp, "ink_mpp_qrsg_clip_prep");
+             p_mpp_relpos_gqa_pf  = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf");
+             p_mpp_relpos_gqa_pf64 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf64");
+             p_mpp_relpos_gqa_pf_v2 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf_v2");
+@@ -1855,6 +1856,13 @@ struct InkMetalRunner {
+                 const char* e = std::getenv("STRATA_INK_M5MAX_I8_MM_MIN_M");
+                 return (e && std::atoi(e) > 0) ? std::atoi(e) : 5;
+             }();
++            bool use_mpp_attn = false;
++            if (!is_tree && use_mpp && n_active_slots == 1 && M >= 32) {
++                use_mpp_attn = true;
++                for (int m = 1; m < M; ++m) if (step.pos[m] != step.pos[0] + m) { use_mpp_attn = false; break; }
++            }
++            const bool use_mpp_trunk_f16_path = (use_mpp && !use_mpp_trunk_i8 && use_mpp_trunk_f16 && M >= mpp_trunk_min_m);
++            const bool fuse_qrsg = (use_mpp_trunk_f16_path && use_mpp_attn);
+             if (use_mpp && use_mpp_trunk_i8) {
+                 const bool shared_qkv = (is_swa && !has_msgs);
+                 const int kv_rows = is_swa ? 1024 : 1056;
+@@ -1906,7 +1914,7 @@ struct InkMetalRunner {
+                                mtl::Arg::V(hd), mtl::Arg::V(st_kv)};
+                     ds.push_back(std::move(dv));
+                 }
+-            } else if (use_mpp && use_mpp_trunk_f16 && M >= mpp_trunk_min_m) {
++            } else if (use_mpp_trunk_f16_path) {
+                 const bool shared_qkv = (is_swa && !has_msgs);
+                 const int n_in_floats = (shared_qkv ? 1 : 3) * M_stride;
+                 push_f32_to_f16(ds, mtl::Arg::B(b_in3, 0), mtl::Arg::B(b_mpp_x_f16, 0), n_in_floats, true);
+@@ -1923,7 +1931,7 @@ struct InkMetalRunner {
+                               is_swa ? mtl::Arg::B(b_k_raw) : mtl::Arg::B(b_mpp_tmp_out, tmp_k_off), M, kv_rows, D, kv_rows, false);
+                 push_mpp_gemm(ds, mtl::Arg::B(w_v_f16[ip]), xv,
+                               is_swa ? mtl::Arg::B(b_v_raw) : mtl::Arg::B(b_mpp_tmp_out, tmp_v_off), M, kv_rows, D, kv_rows, false);
+-                {
++                if (!fuse_qrsg) {
+                     int st_q = 6552;
+                     mtl::Dispatch dq;
+                     dq.barrier = true;
+@@ -1935,7 +1943,7 @@ struct InkMetalRunner {
+                 if (!is_swa) {
+                     int hd = 1, st_kv = 1056;
+                     mtl::Dispatch dk;
+-                    dk.barrier = false;
++                    dk.barrier = fuse_qrsg;
+                     dk.p = &p_mpp_split_kv; dk.grid[0] = (uint32_t)M; dk.grid[1] = 5; dk.tg[0] = 256;
+                     dk.args = {mtl::Arg::B(b_mpp_tmp_out, tmp_k_off), mtl::Arg::B(b_k_raw), mtl::Arg::B(b_kd_taps),
+                                mtl::Arg::V(hd), mtl::Arg::V(st_kv)};
+@@ -2009,11 +2017,6 @@ struct InkMetalRunner {
+ 
+             // 4-tap causal ShortConv on K & V + Q/R L2 clip & tau (ALL 3 run CONCURRENTLY -> saves 48 barriers!)
+             const size_t sc_lbase = (size_t)ip * InkMetalModel::kSconvLayerFloats;
+-            bool use_mpp_attn = false;
+-            if (!is_tree && use_mpp && n_active_slots == 1 && M >= 32) {
+-                use_mpp_attn = true;
+-                for (int m = 1; m < M; ++m) if (step.pos[m] != step.pos[0] + m) { use_mpp_attn = false; break; }
+-            }
+             const bool use_swa_pf_kv = (is_swa && use_mpp_attn && m5.active && m5.use_swa_intrachunk);
+             const bool use_pf_v2 = kv_is_fp8 || (m5.active && (m5.use_reg_relpos_pf || use_swa_pf_kv));
+             const bool use_pf64 = (!use_pf_v2 && !is_swa && !kv_is_fp8 && !use_swa_pf_kv && M >= 64);
+@@ -2039,14 +2042,31 @@ struct InkMetalRunner {
+                     push_sconv(b_v_raw, sc_lbase + InkMetalModel::kSconvVOff, b_vd_taps, sc_hist_v[visit], sc_ring_v[visit], b_v, C_kv, has_dyn, (!is_tree && n_active_slots == 1 && M >= 16 && !save_ring));
+                 }
+ 
+-                mtl::Dispatch dqr;
+-                dqr.barrier = false;
+-                dqr.p = &p_qr_clip_tau;
+-                dqr.grid[0] = (uint32_t)M; dqr.grid[1] = (uint32_t)c.n_head; dqr.tg[0] = 128;
+-                dqr.args = {mtl::Arg::B(b_q), mod->tw(p + ".attn.q_l2_clip.scale"),
+-                            mtl::Arg::B(b_r), mod->tw(p + ".attn.rel_l2_clip.scale"),
+-                            mtl::Arg::B(b_pos), mtl::Arg::V(swa_i)};
+-                ds.push_back(std::move(dqr));
++                if (fuse_qrsg) {
++                    const float sc_q = 1.0f / std::sqrt((float)c.head_dim);
++                    mtl::Dispatch dqr;
++                    dqr.barrier = false;
++                    dqr.p = &p_mpp_qrsg_clip_prep;
++                    dqr.grid[0] = (uint32_t)mpp_attn_m_pad; dqr.grid[1] = (uint32_t)c.n_head; dqr.tg[0] = 128;
++                    dqr.args = {mtl::Arg::B(b_mpp_tmp_out, 0),
++                                mod->tw(p + ".attn.q_l2_clip.scale"),
++                                mod->tw(p + ".attn.rel_l2_clip.scale"),
++                                mtl::Arg::B(b_pos),
++                                mtl::Arg::B(b_mpp_qh), mtl::Arg::B(b_mpp_rh),
++                                mtl::Arg::B(b_sinks), mtl::Arg::B(b_gate_attn),
++                                mtl::Arg::V(M), mtl::Arg::V(mpp_attn_m_pad),
++                                mtl::Arg::V(swa_i), mtl::Arg::V(sc_q)};
++                    ds.push_back(std::move(dqr));
++                } else {
++                    mtl::Dispatch dqr;
++                    dqr.barrier = false;
++                    dqr.p = &p_qr_clip_tau;
++                    dqr.grid[0] = (uint32_t)M; dqr.grid[1] = (uint32_t)c.n_head; dqr.tg[0] = 128;
++                    dqr.args = {mtl::Arg::B(b_q), mod->tw(p + ".attn.q_l2_clip.scale"),
++                                mtl::Arg::B(b_r), mod->tw(p + ".attn.rel_l2_clip.scale"),
++                                mtl::Arg::B(b_pos), mtl::Arg::V(swa_i)};
++                    ds.push_back(std::move(dqr));
++                }
+ 
+                 if (is_tree) {
+                     mtl::Dispatch dkv;
+@@ -2111,7 +2131,7 @@ struct InkMetalRunner {
+                     if (use_mpp_attn) {
+                         const int M_pad = mpp_attn_m_pad;
+                         const float sc = 1.0f / std::sqrt((float)c.head_dim);
+-                        {
++                        if (!fuse_qrsg) {
+                             mtl::Dispatch dp;
+                             dp.p = &p_mpp_prep_qr; dp.grid[0] = (uint32_t)M_pad; dp.grid[1] = 24; dp.tg[0] = 128;
+                             dp.args = {mtl::Arg::B(b_q), mtl::Arg::B(b_r), mtl::Arg::B(b_mpp_qh), mtl::Arg::B(b_mpp_rh),

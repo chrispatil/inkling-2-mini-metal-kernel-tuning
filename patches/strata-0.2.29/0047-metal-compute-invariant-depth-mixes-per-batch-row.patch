@@ -1,0 +1,253 @@
+From b04552299e546fc85379fa1f620e349b48461898 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Sat, 5 Dec 2026 08:14:44 -0800
+Subject: [PATCH 47/56] metal: compute invariant depth mixes per batch row
+
+Give each row separate scratch for its saved-state scores and inverse
+RMS values. Apply the single-row depth mix and its matching wide or
+narrow reduction to each query, including cross-pass messages and the
+final normalization.
+
+Written-by: Claude Sonnet 5.5 (Anthropic)
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 117 ++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h  |  43 +++++--
+ 2 files changed, 148 insertions(+), 12 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index dd9ba0b63..115ceadb4 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -272,6 +272,123 @@ kernel void ink_mix_pair_apply_wide(device const float* blocks [[buffer(0)]], de
+     }
+ }
+ 
++// Row-indexed twins of the three single-row depth-mix kernels above, for verify_m1_match steps of 2 to 8 rows. Each
++// body is the same arithmetic as its original with every row-bound access offset by the row (grid z of the scores
++// kernel, grid y of the apply kernels): states and current rows by row * INK_D, scores by 32 pairs per row, the inverse
++// RMS by 4 floats per row, the output query planes by M_stride. The one-row kernels stay unchanged.
++kernel void ink_mix_pair_scores_rows(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float* queries [[buffer(2)]], device float2* scores [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    uint3 tg [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    int s = int(tg.x), q = int(tg.y), row = int(tg.z);
++    device const float* x = (s == nb ? cur : blocks + size_t(boff + s) * stride) + size_t(row) * INK_D;
++    device const float* w = queries + size_t(q) * INK_D;
++    threadgroup float sh[8];
++    float ss = 0.0f, dt = 0.0f;
++    for (uint d = tid; d < INK_D; d += 256) { float v = x[d]; ss += v*v; dt += v*w[d]; }
++    float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++    float score = ops_tg_sum(dt, sh, tid, 256) * inv * (1.0f / 48.0f);
++    if (!tid) scores[row*32 + q*8+s] = float2(inv, score);
++}
++
++kernel void ink_mix_pair_apply_rows(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float2* scores [[buffer(2)]], device float* out [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    device const float* nw0 [[buffer(7)]], device const float* nw1 [[buffer(8)]], device const float* nw2 [[buffer(9)]],
++    constant int& norm [[buffer(10)]], device const float* queries [[buffer(11)]], device float* rms_out [[buffer(12)]], constant int& M_stride [[buffer(13)]],
++    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    const uint q = tgp.x;
++    const size_t roff = size_t(tgp.y) * INK_D;
++    threadgroup float prob[8], sh[8];
++    device const float* w = queries + size_t(q) * INK_D;
++    float css = 0.0f, cdt = 0.0f;
++    for (uint d = tid; d < INK_D; d += 256) { float v = cur[roff + d]; css += v*v; cdt += v*w[d]; }
++    float cinv = rsqrt(ops_tg_sum(css, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++    float cscore = ops_tg_sum(cdt, sh, tid, 256) * cinv * (1.0f / 48.0f);
++    if (!tid) {
++        device const float2* a = scores + tgp.y*32 + q*8;
++        float mx = -1e30f, sum = 0.0f;
++        for (int s=0; s<=nb; ++s) mx = max(mx, s == nb ? cscore : a[s].y);
++        for (int s=0; s<=nb; ++s) { prob[s] = exp((s == nb ? cscore : a[s].y)-mx); sum += prob[s]; }
++        float isum = 1.0f / sum;
++        for (int s=0; s<=nb; ++s) prob[s] *= isum * (s == nb ? cinv : a[s].x);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device float* dst = out + size_t(q)*M_stride + roff;
++    float ss = 0.0f;
++    for (uint d=tid; d<INK_D; d+=256) {
++        float v = 0.0f;
++        for (int s=0; s<=nb; ++s) {
++            device const float* x = (s == nb ? cur : blocks + size_t(boff+s)*stride) + roff;
++            v = fma(prob[s], x[d], v);
++        }
++        dst[d] = v; ss += v*v;
++    }
++    if (norm) {
++        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++        device const float* nw = q == 0 ? nw0 : q == 1 ? nw1 : nw2;
++        for (uint d=tid; d<INK_D; d+=256) dst[d] = dst[d]*inv*nw[d];
++    }
++    if (!norm) {
++        // An unnormed mix feeds a loop controller: publish its inverse RMS for ink_ctrl_cat_down_bf16_m1.
++        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 256) / float(INK_D) + INK_RMS_EPS);
++        if (!tid) rms_out[tgp.y*4 + q] = inv;
++    }
++}
++
++kernel void ink_mix_pair_apply_wide_rows(device const float* blocks [[buffer(0)]], device const float* cur [[buffer(1)]],
++    device const float2* scores [[buffer(2)]], device float* out [[buffer(3)]],
++    constant int& nb [[buffer(4)]], constant int& stride [[buffer(5)]], constant int& boff [[buffer(6)]],
++    device const float* nw0 [[buffer(7)]], device const float* nw1 [[buffer(8)]], device const float* nw2 [[buffer(9)]],
++    constant int& norm [[buffer(10)]], device const float* queries [[buffer(11)]], device float* rms_out [[buffer(12)]], constant int& M_stride [[buffer(13)]],
++    uint2 tgp [[threadgroup_position_in_grid]], uint tid [[thread_index_in_threadgroup]]) {
++    const uint q = tgp.x;
++    const size_t roff = size_t(tgp.y) * INK_D;
++    threadgroup float prob[8], sh[32];
++    device const float* w = queries + size_t(q) * INK_D;
++    float css = 0.0f, cdt = 0.0f;
++    for (uint d = tid; d < INK_D; d += 1024) { float v = cur[roff + d]; css += v*v; cdt += v*w[d]; }
++    // A 1024-thread group has 32 SIMD groups of 32 lanes: lane i loads partial i and one simd_sum gives the total.
++    threadgroup float shd[32];
++    const float pcs = simd_sum(css), pcd = simd_sum(cdt);
++    if ((tid & 31u) == 0u) { sh[tid >> 5] = pcs; shd[tid >> 5] = pcd; }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    float cinv = rsqrt(simd_sum(sh[tid & 31u]) / float(INK_D) + INK_RMS_EPS);
++    float cscore = simd_sum(shd[tid & 31u]) * cinv * (1.0f / 48.0f);
++    if (!tid) {
++        device const float2* a = scores + tgp.y*32 + q*8;
++        float mx = -1e30f, sum = 0.0f;
++        for (int s=0; s<=nb; ++s) mx = max(mx, s == nb ? cscore : a[s].y);
++        for (int s=0; s<=nb; ++s) { prob[s] = exp((s == nb ? cscore : a[s].y)-mx); sum += prob[s]; }
++        float isum = 1.0f / sum;
++        for (int s=0; s<=nb; ++s) prob[s] *= isum * (s == nb ? cinv : a[s].x);
++    }
++    threadgroup_barrier(mem_flags::mem_threadgroup);
++    device float* dst = out + size_t(q)*M_stride + roff;
++    float ss = 0.0f;
++    for (uint d=tid; d<INK_D; d+=1024) {
++        float v = 0.0f;
++        for (int s=0; s<=nb; ++s) {
++            device const float* x = (s == nb ? cur : blocks + size_t(boff+s)*stride) + roff;
++            v = fma(prob[s], x[d], v);
++        }
++        dst[d] = v; ss += v*v;
++    }
++    if (norm) {
++        const float pss = simd_sum(ss);
++        if ((tid & 31u) == 0u) sh[tid >> 5] = pss;
++        threadgroup_barrier(mem_flags::mem_threadgroup);
++        float inv = rsqrt(simd_sum(sh[tid & 31u]) / float(INK_D) + INK_RMS_EPS);
++        device const float* nw = q == 0 ? nw0 : q == 1 ? nw1 : nw2;
++        for (uint d=tid; d<INK_D; d+=1024) dst[d] = dst[d]*inv*nw[d];
++    }
++    if (!norm) {
++        // An unnormed mix feeds a loop controller: publish its inverse RMS for ink_ctrl_cat_down_bf16_m1.
++        float inv = rsqrt(ops_tg_sum(ss, sh, tid, 1024) / float(INK_D) + INK_RMS_EPS);
++        if (!tid) rms_out[tgp.y*4 + q] = inv;
++    }
++}
++
+ kernel void ink_attn_res_mix(
+     device const float* blocks_buf [[buffer(0)]],
+     device const float* cur_buf    [[buffer(1)]],
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 559968005..cc334d7df 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -252,10 +252,14 @@ struct InkMetalRunner {
+     mtl::Buffer b_prelude;                 // [max_batch, 2304]
+     mtl::Buffer b_bank_blk, b_bank_out;    // cross-pass bank: 1 block + layer 17 output
+     mtl::Buffer b_msgs;                    // [4, max_batch, 2304]
+-    mtl::Buffer b_mix_scores;              // three parts (attention mix, MLP mix, message mix) of [4 queries, 8 states] float2
++    // Three parts (attention mix, MLP mix, message mix) of [rows, 4 queries, 8 states] float2; a step of M rows (1 to
++    // kMixMaxRows) addresses part p at p * M * kMixPartBytes, so a one-row step is the one-row layout.
++    mtl::Buffer b_mix_scores;
+     static constexpr size_t kMixPartBytes = 4 * 8 * 2 * sizeof(float);
+-    mtl::Buffer b_mix_rms;                 // the same three parts of [4 queries] float: inverse RMS of each unnormed mix output
++    static constexpr int kMixMaxRows = 8;
++    mtl::Buffer b_mix_rms;                 // the same three parts of [rows, 4 queries] float: inverse RMS of each unnormed mix output
+     mtl::Pipeline p_mix_pair_scores, p_mix_pair_apply, p_mix_pair_apply_wide;
++    mtl::Pipeline p_mix_pair_scores_rows, p_mix_pair_apply_rows, p_mix_pair_apply_wide_rows;
+     mtl::Buffer b_in3;                     // [3, max_batch, 2304] (Q/K/V inputs)
+     mtl::Buffer b_cat, b_ctrl_gate;        // [max_batch, 4608], [max_batch, 64]
+     mtl::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
+@@ -453,6 +457,9 @@ struct InkMetalRunner {
+         p_mix_pair_scores = cx->pipeline(lib_ops, "ink_mix_pair_scores");
+         p_mix_pair_apply = cx->pipeline(lib_ops, "ink_mix_pair_apply");
+         p_mix_pair_apply_wide = cx->pipeline(lib_ops, "ink_mix_pair_apply_wide");
++        p_mix_pair_scores_rows = cx->pipeline(lib_ops, "ink_mix_pair_scores_rows");
++        p_mix_pair_apply_rows = cx->pipeline(lib_ops, "ink_mix_pair_apply_rows");
++        p_mix_pair_apply_wide_rows = cx->pipeline(lib_ops, "ink_mix_pair_apply_wide_rows");
+         p_ctrl_cat            = cx->pipeline(lib_ops, "ink_ctrl_cat_rms");
+         p_ctrl_cat_down_bf16_m1 = cx->pipeline(lib_ops, "ink_ctrl_cat_down_bf16_m1");
+         p_ctrl_apply          = cx->pipeline(lib_ops, "ink_ctrl_apply_norm");
+@@ -648,8 +655,8 @@ struct InkMetalRunner {
+         b_bank_blk  = cx->alloc(2 * MB * D * 4);
+         b_bank_out  = cx->alloc(MB * D * 4);
+         b_msgs      = cx->alloc(4 * MB * D * 4);
+-        b_mix_scores = cx->alloc(3 * kMixPartBytes);
+-        b_mix_rms = cx->alloc(3 * 4 * sizeof(float));
++        b_mix_scores = cx->alloc(3 * kMixMaxRows * kMixPartBytes);
++        b_mix_rms = cx->alloc(3 * kMixMaxRows * 4 * sizeof(float));
+         b_in3       = cx->alloc(3 * MB * D * 4);
+         b_cat       = cx->alloc(3 * MB * 2 * D * 4);
+         b_ctrl_gate = cx->alloc(3 * MB * c.gate_rank * 4);
+@@ -1607,6 +1614,10 @@ struct InkMetalRunner {
+             ds.push_back(std::move(d));
+         };
+ 
++        // verify_m1_match steps of 2 to 8 rows run the single-row depth mix per row, on the row-indexed twins of its kernels.
++        const bool m1_rows = verify_m1_match && M >= 2 && M <= 8;
++        const bool mix_pair = M == 1 || m1_rows;
++
+         // Single-row depth mix in two dispatches. The scores of the saved states do not depend on the current state,
+         // so that dispatch joins the barrier group before it (`barrier` false) whenever nothing in that group writes
+         // the saved states; the apply dispatch scores the current state itself. Each of the three mixes of a visit
+@@ -1617,8 +1628,9 @@ struct InkMetalRunner {
+             const auto& a = original.args;
+             mtl::Dispatch s;
+             s.barrier = barrier;
+-            s.p = &p_mix_pair_scores; s.grid[0] = (uint32_t)nb; s.grid[1] = (uint32_t)nq; s.tg[0] = 256;
+-            s.args = {a[0], a[1], a[2], mtl::Arg::B(b_mix_scores, (size_t)part * kMixPartBytes), mtl::Arg::V(nb),
++            s.p = m1_rows ? &p_mix_pair_scores_rows : &p_mix_pair_scores;
++            s.grid[0] = (uint32_t)nb; s.grid[1] = (uint32_t)nq; s.grid[2] = (uint32_t)M; s.tg[0] = 256;
++            s.args = {a[0], a[1], a[2], mtl::Arg::B(b_mix_scores, (size_t)part * M * kMixPartBytes), mtl::Arg::V(nb),
+                       mtl::Arg::V(block_stride), original.p == &p_attn_res_mix_norm ? mtl::Arg::V(0) : a[8]};
+             ds.push_back(std::move(s));
+         };
+@@ -1629,14 +1641,21 @@ struct InkMetalRunner {
+             d.barrier = barrier;
+             // One 1024-thread group per query when the GPU allows that many threads for the kernel.
+             const bool wide = p_mix_pair_apply_wide.max_threads >= 1024;
+-            d.p = wide ? &p_mix_pair_apply_wide : &p_mix_pair_apply; d.grid[0] = (uint32_t)nq; d.tg[0] = wide ? 1024 : 256;
+-            d.args = {a[0], a[1], mtl::Arg::B(b_mix_scores, (size_t)part * kMixPartBytes), a[norm ? 6 : 3], mtl::Arg::V(nb),
++            if (m1_rows && wide && p_mix_pair_apply_wide_rows.max_threads < 1024) {
++                fprintf(stderr, "[ink_metal] verify_m1_match: the row-indexed wide depth mix cannot run 1024 threads\n");
++                exit(2);
++            }
++            if (m1_rows) d.p = wide ? &p_mix_pair_apply_wide_rows : &p_mix_pair_apply_rows;
++            else d.p = wide ? &p_mix_pair_apply_wide : &p_mix_pair_apply;
++            d.grid[0] = (uint32_t)nq; d.grid[1] = (uint32_t)M; d.tg[0] = wide ? 1024 : 256;
++            d.args = {a[0], a[1], mtl::Arg::B(b_mix_scores, (size_t)part * M * kMixPartBytes), a[norm ? 6 : 3], mtl::Arg::V(nb),
+                       mtl::Arg::V(block_stride), norm ? mtl::Arg::V(0) : a[8], a[norm ? 3 : 0], a[norm ? 4 : 0], a[norm ? 5 : 0],
+-                      mtl::Arg::V(norm), a[2], mtl::Arg::B(b_mix_rms, (size_t)part * 4 * sizeof(float))};
++                      mtl::Arg::V(norm), a[2], mtl::Arg::B(b_mix_rms, (size_t)part * M * 4 * sizeof(float))};
++            if (m1_rows) d.args.push_back(mtl::Arg::V(M_stride));
+             ds.push_back(std::move(d));
+         };
+         auto push_depth_mix = [&](mtl::Dispatch& original, int nb, int nq, int part, bool scores_barrier) {
+-            if (M != 1) { ds.push_back(std::move(original)); return; }
++            if (!mix_pair) { ds.push_back(std::move(original)); return; }
+             push_mix_scores(original, nb, nq, part, scores_barrier);
+             push_mix_apply(original, nb, nq, part, true);
+         };
+@@ -1702,7 +1721,7 @@ struct InkMetalRunner {
+                               mtl::Arg::B(b_in3),
+                               mtl::Arg::V(n_blocks), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride),
+                               mtl::Arg::V(nq), mtl::Arg::V(boff)};
+-                    if (M != 1) {
++                    if (!mix_pair) {
+                         ds.push_back(std::move(d));
+                     } else {
+                         // One barrier group applies the message mix (its saved-state scores were pushed before the visit) and this mix.
+@@ -2931,7 +2950,7 @@ struct InkMetalRunner {
+                                mtl::Arg::B(b_msgs),
+                                mtl::Arg::V(bank_n), mtl::Arg::V(block_stride), mtl::Arg::V(M_stride),
+                                mtl::Arg::V(nq), mtl::Arg::V(boff)};
+-                    if (M != 1) {
++                    if (!mix_pair) {
+                         ds.push_back(std::move(dm));
+                     } else {
+                         push_mix_scores(dm, bank_n, nq, kMixMsg, false);

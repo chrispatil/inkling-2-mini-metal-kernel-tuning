@@ -1,0 +1,119 @@
+From e98fef085deb9292475e065a01cd862e1d8aaba5 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Thu, 26 Nov 2026 12:25:57 -0500
+Subject: [PATCH 29/56] metal: commit the first decode dispatches while
+ encoding the rest
+
+A single-token step is two command buffers; the first 64 dispatches (to
+the next barrier) are committed while the CPU encodes the rest, hiding
+about 0.47 ms of encode time per token.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++2.53% (SE 0.18), decode (10k context) +3.25% (SE 0.18).
+
+Candidate: fable-017-commit-head-while-encoding
+Written-by: Claude Fable 5.2 (Anthropic)
+Ported-to: v0.2.24
+---
+ engine/metal/src/mtl_rt.h                    |  5 +++
+ engine/metal/src/mtl_rt.mm                   | 37 ++++++++++++++++++++
+ engine/src/inkling2/metal/ink_metal_runner.h |  9 +++--
+ 3 files changed, 48 insertions(+), 3 deletions(-)
+
+diff --git a/engine/metal/src/mtl_rt.h b/engine/metal/src/mtl_rt.h
+index 5474c12b6..3aa37e3f9 100644
+--- a/engine/metal/src/mtl_rt.h
++++ b/engine/metal/src/mtl_rt.h
+@@ -189,6 +189,11 @@ public:
+     // A dependency graph in ONE concurrent encoder: a memory barrier only before dispatches with `barrier` set, so
+     // the dispatches between two barriers may overlap.  Returns the GPU time in seconds.
+     double run_graph(const std::vector<Dispatch>& ds, size_t count = (size_t) -1);   // count: only the first `count` dispatches (the step profile's prefixes)
++    // run_graph in two command buffers on the same queue: the first `head` dispatches (extended to the next dispatch
++    // with `barrier` set, so the cut stands where a barrier stood and splits no overlapping pair) are committed before
++    // the rest is encoded, and the GPU runs them while the host encodes.  Returns the time from the first buffer's GPU
++    // start to the second's GPU end.
++    double run_graph_head(const std::vector<Dispatch>& ds, size_t head);
+     // run_graph on a SECOND queue, committed without waiting: the GPU may overlap it with work on the main queue (the two must touch
+     // different buffers).  Returns a token; wait_async(token) blocks until it has completed (returns its GPU time in seconds).
+     void* run_graph_async(const std::vector<Dispatch>& ds);
+diff --git a/engine/metal/src/mtl_rt.mm b/engine/metal/src/mtl_rt.mm
+index b8844b954..1d6fc88ee 100644
+--- a/engine/metal/src/mtl_rt.mm
++++ b/engine/metal/src/mtl_rt.mm
+@@ -673,6 +673,43 @@ static void encode_flat(id<MTLComputeCommandEncoder> enc, const FlatDispatch& d,
+     }
+ }
+ 
++double Context::run_graph_head(const std::vector<Dispatch>& ds, size_t head) {
++    static const bool spin = !(std::getenv("STRATA_METAL_SPIN") && std::string(std::getenv("STRATA_METAL_SPIN")) == "0");
++    size_t cut = std::min(head, ds.size());
++    while (cut < ds.size() && !ds[cut].barrier) ++cut;
++    if (cut == 0 || cut == ds.size()) return run_graph(ds);
++    impl_->commit_residency_if_dirty();
++    @autoreleasepool {
++        id<MTLCommandBuffer> part[2];
++        for (int s = 0; s < 2; ++s) {
++            const size_t begin = s ? cut : 0, end = s ? ds.size() : cut;
++            part[s] = [impl_->q commandBufferWithUnretainedReferences];
++            id<MTLComputeCommandEncoder> enc = [part[s] computeCommandEncoderWithDispatchType:MTLDispatchTypeConcurrent];
++            for (size_t i = begin; i < end; ++i) {
++                if (i > begin && ds[i].barrier) [enc memoryBarrierWithScope:MTLBarrierScopeBuffers];
++                encode(enc, ds[i]);
++            }
++            [enc endEncoding];
++            [part[s] commit];   // (the queue runs its buffers in the order they were committed)
++        }
++        impl_->touch();
++        id<MTLCommandBuffer> cb = part[1];
++        if (spin) {
++            const auto t0 = std::chrono::steady_clock::now();
++            while (cb.status < MTLCommandBufferStatusCompleted &&
++                   std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count() < 20e-3) {}
++        }
++        if (cb.status < MTLCommandBufferStatusCompleted) [cb waitUntilCompleted];
++        for (int s = 0; s < 2; ++s) {
++            if (part[s].status != MTLCommandBufferStatusCompleted) {
++                std::fprintf(stderr, "mtl: command buffer failed: %s\n", [[part[s].error localizedDescription] UTF8String]);
++                std::exit(5);
++            }
++        }
++        return part[1].GPUEndTime - part[0].GPUStartTime;
++    }
++}
++
+ void* Context::run_graph_async(const std::vector<Dispatch>& ds) {
+     seg_tm_.n_dis_plain += ds.size();
+     @autoreleasepool {
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index 14696fa41..7e6c1292d 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -1384,7 +1384,8 @@ struct InkMetalRunner {
+         ds.push_back(std::move(d));
+     }
+ 
+-    double exec_dispatches(const std::vector<mtl::Dispatch>& ds) {
++    // head_split: a single-token step commits its first dispatches while the rest is encoded (ink_metal #29); the M5 Max flat tape keeps its own single command buffer.
++    double exec_dispatches(const std::vector<mtl::Dispatch>& ds, bool head_split = false) {
+         if (m5.active && m5.use_flat_tape) {
+             flat_ds_.clear();
+             if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());
+@@ -1404,7 +1405,9 @@ struct InkMetalRunner {
+             }
+             return cx->run_graph_flat(flat_ds_.data(), flat_ds_.size());
+         }
+-        return cx->run_graph(ds);
++        // Never in an M5 Max mode: its scratch buffers have hazard tracking off (alloc_untracked), and there it is the one
++        // command buffer with explicit barriers that orders the dispatches.
++        return (head_split && !m5.active) ? cx->run_graph_head(ds, 64) : cx->run_graph(ds);
+     }
+ 
+     void push_f32_to_f16(std::vector<mtl::Dispatch>& ds, const mtl::Arg& src, const mtl::Arg& dst, int n_floats, bool barrier = true) {
+@@ -3089,7 +3092,7 @@ struct InkMetalRunner {
+         }   // !reuse_ds
+ 
+         // Execute ALL 48 visits in ONE Metal command buffer!
+-        last_gpu_ms = exec_dispatches(ds) * 1e3;
++        last_gpu_ms = exec_dispatches(ds, M == 1) * 1e3;
+         if (const char* pe = std::getenv("STRATA_INK_M5MAX_PROF"); pe && pe[0] == '1') {
+             static int prof_seen[4] = {0, 0, 0, 0};
+             const int bk = (M == 1) ? 0 : (M == 8) ? 1 : (M == 16) ? 2 : (M >= 1024 ? 3 : -1);

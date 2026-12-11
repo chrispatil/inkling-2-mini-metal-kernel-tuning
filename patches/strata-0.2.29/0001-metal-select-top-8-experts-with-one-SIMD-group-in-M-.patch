@@ -1,0 +1,54 @@
+From 6125cedab5a36b0b77d549aace80b12345841faa Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Tue, 24 Nov 2026 22:30:26 -0500
+Subject: [PATCH 01/56] metal: select top-8 experts with one SIMD group in M=1
+ router plans
+
+Replace the serial 8 x 128 score scan with one SIMD group holding four
+scores per lane. Ties still go to the lowest expert index.
+Measured (M3 Max, vs. the previous patch): decode (128-token context)
++1.83% (SE 0.23), decode (10k context) +1.56% (SE 0.45).
+
+Candidate: astra-003-simd-router-selection
+Written-by: GPT-6.2 Astra (OpenAI)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_ops.metal | 24 +++++++++++++------
+ 1 file changed, 17 insertions(+), 7 deletions(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_ops.metal b/engine/src/inkling2/metal/ink_metal_ops.metal
+index 147a3392c..98de942be 100644
+--- a/engine/src/inkling2/metal/ink_metal_ops.metal
++++ b/engine/src/inkling2/metal/ink_metal_ops.metal
+@@ -1221,14 +1221,24 @@ kernel void ink_router_topk8_plan_m1(
+     sh_prob[tid] = isfinite(p) ? p : 0.0f;
+     sh_score[tid] = isfinite(sc) ? sc : -1e29f;
+     threadgroup_barrier(mem_flags::mem_threadgroup);
++    if (tid >= 32) return;
++    const int lane = int(tid);
++    float s0 = sh_score[lane], s1 = sh_score[lane + 32];
++    float s2 = sh_score[lane + 64], s3 = sh_score[lane + 96];
++    int sel[8]; float pw[8]; float sum = 0.0f;
++    for (int k = 0; k < 8; ++k) {
++        const float best = simd_max(max(max(s0, s1), max(s2, s3)));
++        const int id = s0 == best ? lane : s1 == best ? lane + 32 :
++                       s2 == best ? lane + 64 : s3 == best ? lane + 96 : 128;
++        const int first = simd_min(id);
++        const int bi = best > -1e30f ? first : k;
++        if (bi == lane) s0 = -1e30f;
++        if (bi == lane + 32) s1 = -1e30f;
++        if (bi == lane + 64) s2 = -1e30f;
++        if (bi == lane + 96) s3 = -1e30f;
++        if (lane == 0) { sel[k] = bi; pw[k] = sh_prob[bi]; sum += pw[k]; }
++    }
+     if (tid == 0) {
+-        int sel[8]; float pw[8]; float sum = 0.0f;
+-        for (int k = 0; k < 8; ++k) {
+-            int bi = -1; float bs = -1e30f;
+-            for (int e = 0; e < 128; ++e) if (sh_score[e] > bs) { bs = sh_score[e]; bi = e; }
+-            if (bi < 0) bi = k;
+-            sel[k] = bi; pw[k] = sh_prob[bi]; sum += pw[k]; sh_score[bi] = -1e30f;
+-        }
+         const float inv = route_scale / (sum + 1e-20f);
+         for (int k = 0; k < 8; ++k) {
+             topk_idx[k] = sel[k];

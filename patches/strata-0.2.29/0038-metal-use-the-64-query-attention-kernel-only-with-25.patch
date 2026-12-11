@@ -1,0 +1,32 @@
+From 146d098579e7cfcee3ad45a9d20c5c932be6bd56 Mon Sep 17 00:00:00 2001
+From: Chris Patil <116297895+chrispatil@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 10:14:51 -0500
+Subject: [PATCH 38/56] metal: use the 64-query attention kernel only with 256+
+ threads
+
+Fall back to the 32-query kernel (and its Q padding) when the pipeline
+grants fewer than 256 threads per threadgroup. Portability only: same
+kernel on the M3 Max.
+No speed change intended; measured flat within noise.
+
+Candidate: neon-056-pf64-max-threads-guard
+Written-by: Gemini 4 Neon (Google)
+Ported-to: v0.2.24
+---
+ engine/src/inkling2/metal/ink_metal_runner.h | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/engine/src/inkling2/metal/ink_metal_runner.h b/engine/src/inkling2/metal/ink_metal_runner.h
+index eec1ef6ea..39fed2695 100644
+--- a/engine/src/inkling2/metal/ink_metal_runner.h
++++ b/engine/src/inkling2/metal/ink_metal_runner.h
+@@ -2020,7 +2020,8 @@ struct InkMetalRunner {
+             const size_t sc_lbase = (size_t)ip * InkMetalModel::kSconvLayerFloats;
+             const bool use_swa_pf_kv = (is_swa && use_mpp_attn && m5.active && m5.use_swa_intrachunk);
+             const bool use_pf_v2 = kv_is_fp8 || (m5.active && (m5.use_reg_relpos_pf || use_swa_pf_kv));
+-            const bool use_pf64 = (!use_pf_v2 && !is_swa && !kv_is_fp8 && !use_swa_pf_kv && M >= 64);
++            const bool use_pf64 = (!use_pf_v2 && !is_swa && !kv_is_fp8 && !use_swa_pf_kv && M >= 64 &&
++                                   p_mpp_relpos_gqa_pf64.max_threads >= 256);
+             const int mpp_attn_m_pad = use_pf64 ? ((M + 63) & ~63) : ((M + 31) & ~31);
+             {
+                 int C_kv = 1024, has_dyn = is_swa ? 0 : 1, swa_i = is_swa ? 1 : 0;
