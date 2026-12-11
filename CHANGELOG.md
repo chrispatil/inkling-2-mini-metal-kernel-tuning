@@ -2,6 +2,14 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
+## Unreleased (docs)
+
+Docs-only update adding the 2026-12-11 evening quiet-block timing runs on Strata `v0.2.29` (no patches changed):
+
+- **Engine + pack headline on `v0.2.29` (`SQ-20-T8-U6` on our published binary `e8632c6f…` with `STRATA_INK_M_INVARIANT=1` vs pristine source-built `v0.2.29` with stock `SQ-20`, 10 AB/BA pairs, native synthetic `--bench`):** short decode `40.86 → 73.90 tok/s` (**+80.9 ± 0.23 %**), 10k decode `38.08 → 67.59 tok/s` (**+77.5 ± 0.10 %**), 10k prefill `831.9 → 982.3 tok/s` (**+18.1 ± 0.03 %**).
+- **Repeat of same-`SQ-20` kernels/engine-only run on `v0.2.29` (10 AB/BA pairs):** short **+35.9 %**, 10k **+36.4 %**, 10k prefill **+18.0 %**, P2 **+21.0 %**, P4 **+20.3 %**, P8 **+15.4 %** *(P8 failed its own SE/CV/halves checks and is labeled **unstable**)*, confirming the morning run (+35.7 / +36.3 / +18.0 / +20.9 / +20.2 / +17.3 %) across all five stable cases.
+- **Noise & baseline notes:** both evening runs were again flagged noisy by our strict >1 MB outside-network rule even with all our agents on hold (up to 37.7 MB in a counted pair of the `T8-U6` run and 43.6 MB in the `SQ-20` repeat; source unknown), while every case except evening P8 passed its own precision checks. Noted explicitly that `v1.4.0`'s headline baseline was the installed official Strata `0.1.72` while `v0.2.29`'s is our pristine source build of `v0.2.29` (each gain against its own stock), and updated the `v0.2.29` not-re-run lists now that single-request short/10k `T8-U6` timing is measured.
+
 ## v1.6.0+strata-0.2.29 (2026-12-11)
 
 **New: 56-patch series ported to Strata `v0.2.29` (`strata-inkling` `0.1.77`) in [`patches/strata-0.2.29/`](patches/strata-0.2.29/README.md).** `patches/strata-0.2.29/` is now the recommended base; `patches/strata-0.2.24/` and `patches/strata-0.2.21/` remain unchanged.
@@ -19,7 +27,7 @@ Added:
 - **Strata `answer_room` benchmarking tip:** documented in [README.md](README.md#how-to-use-it), [docs/measurement.md](docs/measurement.md#5-end-to-end-quality-checkpoints-gpqa-and-ifeval), and [patches/strata-0.2.29/README.md](patches/strata-0.2.29/README.md) that Strata's default `answer_room` ends an Inkling reply's thinking early (keeping a quarter of `max_tokens`, at least 512 tokens and at most half, for the answer) when no thinking budget is set, so any benchmark that should not be cut this way should set `"answer_room": false` or a thinking budget.
 - **[CREDITS.md](CREDITS.md):** added Strata `v0.2.29` / `#7620` context, updated `#7639` status, and added `v1.6.0` contributor roles.
 
-Not re-run on `v0.2.29`: accuracy gate against stock, GPQA/IFEval quality slice, `T8-U6` and 20k/40k timings, `v1.5` serving timings, cross-slot copy with pictures or parked states on a real GPU backend (CPU mock only), `SQv2-20`, `apply.sh` end to end, DSpark, FP8 K/V, and M5 Max (full list in [patches/strata-0.2.29/README.md](patches/strata-0.2.29/README.md#what-was-not-checked-on-v0229)).
+Not re-run on `v0.2.29`: accuracy gate against stock, GPQA/IFEval quality slice, 20k/40k and multi-slot `T8-U6` timings, `v1.5` serving timings, cross-slot copy with pictures or parked states on a real GPU backend (CPU mock only), `SQv2-20`, `apply.sh` end to end, DSpark, FP8 K/V, and M5 Max (full list in [patches/strata-0.2.29/README.md](patches/strata-0.2.29/README.md#what-was-not-checked-on-v0229)).
 
 ## v1.5.0+strata-0.2.24 (2026-12-08)
 

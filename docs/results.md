@@ -496,18 +496,32 @@ In `v1.6.0` we ported all 56 patches onto unmodified **Strata `v0.2.29`** (tag `
   - **Agent-turn short-read and decode-priority answers (`T8-U6`):** accepted (decode priority `k = 36` matched `k = 0` on 10 of 10).
   - Not bit-identical to stock Strata `v0.2.29`: patches 1–41 reorder arithmetic and pass an accuracy gate instead (the strict comparison with stock is recorded for information); the accuracy gate against stock and GPQA/IFEval quality slice carry over from our `v0.2.24` series by this sampled equality and were not re-run. Three first attempts were stopped by our own test tooling, not by the build (a start-up guard refused one before any GPU job ran, one compared against the wrong baseline—stock instead of our `v0.2.24` release—and one parser didn't know a new log line); all three were fixed, reviewed, and recorded in our notes, and the saved prefix-sharing run was re-judged offline.
 
-#### Native speed check on Strata v0.2.29 (2026-12-11)
+#### Engine + pack headline on Strata v0.2.29 (`T8-U6`, 2026-12-11)
 
-Measured 2026-12-11 on the same **M3 Max 64 GB**: pristine source-built Strata `v0.2.29` (`0.1.77`, `49594e0e…`, switch off) vs our patched 56-patch `v0.2.29` binary (`e8632c6f…`, `STRATA_INK_M_INVARIANT=1`), **kernels/engine only, same `SQ-20` pack** (the `v0.2.21`/`v0.2.22` `SQ-20` file; the 2-, 4-, and 8-request rows include the parity switch's own effect), FP16 K/V, `--draft off`, native synthetic `--bench`, 10 alternating AB/BA pairs after a 610 s (4-pair) soak, AC power, Spotlight and photo daemons paused. Measured on an otherwise idle Mac, but flagged noisy by our own strict rule: outside network traffic above 1 MB appeared during some measurement pairs (4–7 MB in five of the ten counted pairs, and up to 42 MB during warm-up), most likely our own AI agent sessions talking to their APIs. Every case passed its own precision checks (standard errors 0.02–0.15 %, stable first vs second half), so we expect the numbers to hold; a re-run on a fully quiet machine will confirm them. (Exact traffic: 4.3–42.0 MB in 3 soak pairs and 4.4–6.6 MB in counted pairs 2, 4, 6, 8, 10; per-case `unsteady`, `noisy_se`, and `noisy_cv` are all `false`, though they do not clear the run-level noise flag.)
+Measured 2026-12-11 (evening quiet block, all our agents on hold) on the same **M3 Max 64 GB**: pristine source-built Strata `v0.2.29` (`0.1.77`, `49594e0e…`, switch off) with stock `SQ-20` (`v0.2.21`/`v0.2.22` file) vs our published 56-patch `v0.2.29` binary (`e8632c6f…`, `STRATA_INK_M_INVARIANT=1`) with the 8-bit `SQ-20-T8-U6` pack (**engine + pack, synthetic prompts**; 10 alternating AB/BA pairs after a 507 s / 7-pair soak, FP16 K/V, `--draft off`, AC power, Spotlight and photo daemons paused). *(Baseline note: `v1.4.0`'s headline baseline was the installed official Strata `0.1.72` binary, while this run compares against our pristine source build of `v0.2.29`; each gain is against its own stock.)*
 
-| Case (kernels/engine only, same `SQ-20` pack, synthetic native bench) | Pristine `v0.2.29` (`0.1.77`) | Patched 56-patch `v0.2.29` (`M_INVARIANT=1`) | Paired gain ± SE | CV stock / tuned |
+**Noise flag:** flagged noisy by our strict >1 MB outside-network rule even with all our agents on hold (soak pairs 1, 3, 5: 1.2–8.0 MB; counted pairs 2, 3, 7: 7.1, **37.7**, and 4.4 MB; source unknown). All three cases passed their own precision checks (`unsteady`, `noisy_se`, and `noisy_cv` are all `false`, ratio half-shifts ≤ 0.06 %; per-case checks do not clear the run-level noise flag).
+
+| Case (engine + pack, synthetic native bench, 10 pairs) | Pristine `v0.2.29` `SQ-20` | Patched `v0.2.29` + `T8-U6` (`M_INVARIANT=1`) | Paired gain ± SE | CV stock / tuned |
 |---|---:|---:|---:|---:|
-| Short decode (128 tok, 1 req) | 40.83 tok/s | **55.42 tok/s** | **+35.73 ± 0.06 %** | 0.17 / 0.11 % |
-| 10k decode (1 req) | 38.13 tok/s | **51.97 tok/s** | **+36.30 ± 0.12 %** | 0.22 / 0.09 % |
-| 10k prefill (1 req) | 831.82 tok/s | **981.67 tok/s** | **+18.01 ± 0.02 %** | 0.08 / 0.06 % |
-| 2 requests, 128-tok aggregate decode | 64.47 tok/s | **77.94 tok/s** | **+20.89 ± 0.04 %** | 0.10 / 0.07 % |
-| 4 requests, 128-tok aggregate decode | 92.93 tok/s | **111.72 tok/s** | **+20.22 ± 0.09 %** | 0.22 / 0.06 % |
-| 8 requests, 128-tok aggregate decode *(speed only)* | 110.13 tok/s | **129.14 tok/s** | **+17.26 ± 0.15 %** | 0.35 / 0.32 % |
+| Short decode (128 tok, 1 req) | 40.86 tok/s | **73.90 tok/s** | **+80.86 ± 0.23 %** | 0.13 / 0.36 % |
+| 10k decode (1 req) | 38.08 tok/s | **67.59 tok/s** | **+77.50 ± 0.10 %** | 0.11 / 0.11 % |
+| 10k prefill (1 req) | 831.89 tok/s | **982.26 tok/s** | **+18.08 ± 0.03 %** | 0.05 / 0.06 % |
+
+#### Kernels/engine-only native speed on Strata v0.2.29 (two 10-pair runs, same `SQ-20` pack, 2026-12-11)
+
+Two independent 10-pair AB/BA runs on the same **M3 Max 64 GB**, comparing pristine source-built Strata `v0.2.29` (`0.1.77`, `49594e0e…`, switch off) vs our published 56-patch `v0.2.29` binary (`e8632c6f…`, `STRATA_INK_M_INVARIANT=1`), **kernels/engine only, same `SQ-20` pack** (`v0.2.21`/`v0.2.22` file; 2-, 4-, and 8-request rows include the parity switch's own effect; FP16 K/V, `--draft off`, native synthetic `--bench`, AC power, Spotlight and photo daemons paused):
+- **Run 1 (morning, 610 s / 4-pair soak):** measured on an otherwise idle Mac, flagged noisy by our strict >1 MB outside-network rule (4.3–42.0 MB in 3 soak pairs; 4.4–6.6 MB in counted pairs 2, 4, 6, 8, 10). All 6 cases passed their own precision checks (`unsteady`, `noisy_se`, `noisy_cv` all `false`).
+- **Run 2 (evening repeat, all agents on hold, 616 s / 4-pair soak):** also flagged noisy by the same >1 MB outside-network rule (3.5–14.1 MB in 3 soak pairs; 7.2–8.0 MB in 5 counted pairs and **43.6 MB** in counted pair 5; source unknown). Five of six cases passed their own precision checks and matched Run 1 within 0.03–0.17 percentage points; **8-request decode (`P8`) failed its own SE/CV/halves checks** (`noisy_se: true`, `noisy_cv: true`, ratio half-shift −1.42 %, CV 1.47 / 0.87 %) and is labeled **unstable**.
+
+| Case (kernels/engine only, same `SQ-20` pack) | Run 1 rates (stock → tuned) | Run 1 gain ± SE (CV) | Run 2 rates (stock → tuned) | Run 2 gain ± SE (CV) |
+|---|---:|---:|---:|---:|
+| Short decode (128 tok, 1 req) | 40.83 → **55.42** tok/s | **+35.73 ± 0.06 %** (0.17 / 0.11 %) | 40.81 → **55.46** tok/s | **+35.90 ± 0.07 %** (0.14 / 0.09 %) |
+| 10k decode (1 req) | 38.13 → **51.97** tok/s | **+36.30 ± 0.12 %** (0.22 / 0.09 %) | 38.10 → **51.95** tok/s | **+36.35 ± 0.10 %** (0.17 / 0.10 %) |
+| 10k prefill (1 req) | 831.82 → **981.67** tok/s | **+18.01 ± 0.02 %** (0.08 / 0.06 %) | 831.67 → **981.72** tok/s | **+18.04 ± 0.02 %** (0.07 / 0.07 %) |
+| 2 requests, 128-tok aggregate decode | 64.47 → **77.94** tok/s | **+20.89 ± 0.04 %** (0.10 / 0.07 %) | 64.35 → **77.89** tok/s | **+21.04 ± 0.04 %** (0.08 / 0.09 %) |
+| 4 requests, 128-tok aggregate decode | 92.93 → **111.72** tok/s | **+20.22 ± 0.09 %** (0.22 / 0.06 %) | 92.82 → **111.70** tok/s | **+20.34 ± 0.09 %** (0.21 / 0.13 %) |
+| 8 requests, 128-tok aggregate decode *(speed only)* | 110.13 → **129.14** tok/s | **+17.26 ± 0.15 %** (0.35 / 0.32 %) | 111.01 → **128.07** tok/s | **+15.39 ± 0.50 %** *(unstable; CV 1.47 / 0.87 %)* |
 
 ### oMLX 0.8.2 through each server's API
 
