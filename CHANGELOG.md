@@ -2,6 +2,23 @@
 
 Versions follow the scheme in the [README](README.md#versions-and-updates): the patch set's own version, with the Strata base in the build metadata.
 
+## v1.6.0+strata-0.2.29 (2026-12-11)
+
+**New: 56-patch series ported to Strata `v0.2.29` (`strata-inkling` `0.1.77`) in [`patches/strata-0.2.29/`](patches/strata-0.2.29/README.md).** `patches/strata-0.2.29/` is now the recommended base; `patches/strata-0.2.24/` and `patches/strata-0.2.21/` remain unchanged.
+
+Added:
+
+- **New series [`patches/strata-0.2.29/`](patches/strata-0.2.29/README.md) (56 patches + `apply.sh` + `LICENSE-STRATA`):**
+  - Base: unmodified Strata `v0.2.29` (tag `3f72fa282604d2405e00a73c928c5076bc0c0df0`), engine `0.1.77`.
+  - Clean `git am` of `0001`–`0056` onto `v0.2.29` reproduces tree `51abbef049e6d2d634abd7253c5198e3e8fcb7c6`; a clean rebuild matches the production binary byte for byte (`sha256` `e8632c6f7d351a9bd9030e64ae71fe1245153d5a527793c27df775358c655433`).
+  - Integrates our Metal cross-slot prefix copying (`0054`–`0055`) with upstream `v0.2.29`'s picture-aware and parked-RAM/disk prefix machinery (`#7620`, CUDA backend only): longest usable matching prefix wins (ties prefer same slot → clean GPU copy → parked RAM → disk; pinned copies exclude picture rows).
+  - **New env requirement on `v0.2.29`:** to match `v1.5`'s shared-prefix caching on this base, set **`STRATA_INK_PREFIX_COPY=1`** in the engine `"env"` block (default off so unconfigured builds match stock `v0.2.29`) **and** **`STRATA_INKLING_SHARED_PREFIX=1`** in Control's own process environment.
+- **CPU validation & GPU check status:** CPU CTest passed 10/10, upstream prefix tests 52/52 (off and on), expanded copy tests 54/54, Metal source contracts 18/18, and both standalone unit tests passed. **[PENDING: GPU correctness check of the published v0.2.29 binary]**.
+- **Preliminary speed on `v0.2.29` (2026-12-11, kernels only, same `SQ-20` pack, published binary `e8632c6f…` with `STRATA_INK_M_INVARIANT=1` vs pristine source-built `v0.2.29`, 10 AB/BA pairs on native synthetic `--bench`; preliminary, flagged noisy due to outside network traffic; details in [docs/results.md](docs/results.md#the-patch-series-for-strata-v0229-v160)):**
+  - Short decode (128 tok): **+35.7 %** (`40.83 → 55.42 tok/s`, SE 0.06 %); 10k decode: **+36.3 %** (`38.13 → 51.97 tok/s`, SE 0.12 %); 10k prefill: **+18.0 %** (`831.82 → 981.67 tok/s`, SE 0.02 %); 2/4/8 requests aggregate decode: **+20.9 % / +20.2 % / +17.3 %**.
+- **Strata `answer_room` benchmarking tip:** documented in [README.md](README.md#how-to-use-it), [docs/measurement.md](docs/measurement.md#5-end-to-end-quality-checkpoints-gpqa-and-ifeval), and [patches/strata-0.2.29/README.md](patches/strata-0.2.29/README.md) that Strata's default `answer_room` forces an Inkling answer at `max_tokens` minus a quarter when no thinking budget is set, so any unforced benchmark should set `"answer_room": false`.
+- **[CREDITS.md](CREDITS.md):** added Strata `v0.2.29` / `#7620` context, updated `#7639` status, and added `v1.6.0` contributor roles.
+
 ## v1.5.0+strata-0.2.24 (2026-12-08)
 
 **New: opt-in multi-request serving scheduling and cross-slot shared-prefix caching for Strata `v0.2.24`, plus 20k/40k long-context timings and our 6-bit trunk negative result.** All new engine features are off by default; `patches/strata-0.2.21/` is unchanged.

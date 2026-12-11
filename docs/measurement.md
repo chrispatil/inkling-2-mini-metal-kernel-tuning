@@ -191,6 +191,8 @@ Both slices are frozen once with a fixed random seed (`20261125`) so every check
 
 We judge the tuned build item-by-item against a **fresh stock run** made on the same server version and settings (our older stock baseline is kept only as a sanity check). That precaution paid off immediately: Strata's server layer (`Control 0.1.68`) had introduced a default 2,048-token thinking cap at effort `low`, whereas our earlier baseline had used 24,576 tokens. Pinning `"inkling_thinking_budget": 24576` on both runs let our fresh stock run reproduce the older baseline cleanly (identical 39/50 on GPQA with zero flips, and 87 vs 86/100 on IFEval).
 
+**Tip for unforced benchmarks on Strata (`answer_room`):** Strata's default `answer_room` setting is on—when no thinking budget is set, it wraps up thinking and forces an Inkling answer when a quarter of `max_tokens` remains (for Inkling 2 Mini, whenever `max_tokens` is 16 or more). Any unforced benchmark should explicitly set `"answer_room": false` in its serve config.
+
 We score each test with a one-sided **exact McNemar's test** (a paired statistical test looking only at items where the two builds disagree): a checkpoint **FAILs** if either GPQA or prompt-level IFEval drops with `p < 0.05` (one-sided, tuned worse), or if the tuned build produces more than 2 extra non-answers or truncated replies.
 
 Across the project, **all four quality checkpoints PASSED** against the fresh stock run (39/50 GPQA, 87/100 IFEval prompt):
