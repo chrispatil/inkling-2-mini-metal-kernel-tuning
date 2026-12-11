@@ -39,9 +39,9 @@ Neither setting alone turns on automatic cross-slot sharing: the `v1.5` Control 
 
 *(Benchmarking tip: Strata's default `answer_room` ends an Inkling reply's thinking early—keeping a quarter of `max_tokens`, at least 512 tokens and at most half, for the answer—when the request sets no thinking budget. For any benchmark that should not be cut this way, set `"answer_room": false` or an explicit thinking budget.)*
 
-## Preliminary speed (2026-12-11)
+## Speed (2026-12-11)
 
-Measured on an M3 Max (64 GB), **kernels/engine only, same `SQ-20` pack** (the `v0.2.21`/`v0.2.22` `SQ-20` file), our patched `v0.2.29` binary (`e8632c6f…`) with `STRATA_INK_M_INVARIANT=1` vs pristine source-built Strata `v0.2.29` (`0.1.77`, switch off), 10 alternating AB/BA pairs on the native synthetic `--bench` after a 610 s soak (preliminary pending the GPU correctness check below; the 2-, 4-, and 8-request rows include the parity switch's own effect). Measured on a quiet Mac with nothing else running, but flagged noisy by our own strict rule: outside network traffic above 1 MB appeared during some measurement pairs (4–7 MB in five of the ten counted pairs, and up to 42 MB during warm-up), most likely our own AI agent sessions talking to their APIs. Every case passed its own precision checks (standard errors 0.02–0.15 %, stable first vs second half), so we expect the numbers to hold; a re-run on a fully quiet machine will confirm them. Full table in [docs/results.md](../../docs/results.md#the-patch-series-for-strata-v0229-v160).
+Measured on an M3 Max (64 GB), **kernels/engine only, same `SQ-20` pack** (the `v0.2.21`/`v0.2.22` `SQ-20` file), our patched `v0.2.29` binary (`e8632c6f…`) with `STRATA_INK_M_INVARIANT=1` vs pristine source-built Strata `v0.2.29` (`0.1.77`, switch off), 10 alternating AB/BA pairs on the native synthetic `--bench` after a 610 s soak (the 2-, 4-, and 8-request rows include the parity switch's own effect). Measured on a quiet Mac with nothing else running, but flagged noisy by our own strict rule: outside network traffic above 1 MB appeared during some measurement pairs (4–7 MB in five of the ten counted pairs, and up to 42 MB during warm-up), most likely our own AI agent sessions talking to their APIs. Every case passed its own precision checks (standard errors 0.02–0.15 %, stable first vs second half), so we expect the numbers to hold; a re-run on a fully quiet machine will confirm them. Full table in [docs/results.md](../../docs/results.md#the-patch-series-for-strata-v0229-v160).
 
 - Short decode (128 tok, 1 req): **+35.7 %** (`40.83 → 55.42 tok/s`, SE 0.06 %)
 - 10k decode (1 req): **+36.3 %** (`38.13 → 51.97 tok/s`, SE 0.12 %)
@@ -52,16 +52,22 @@ Measured on an M3 Max (64 GB), **kernels/engine only, same `SQ-20` pack** (the `
 
 - **Clean apply & reproducible build:** applying `0001`–`0056` with `git am` onto Strata `v0.2.29` (commit `3f72fa282604…`) reproduces tree `51abbef049e6d2d634abd7253c5198e3e8fcb7c6`. Two independent builds of that patched tree on the same host and toolchain gave the exact same `0.1.77` binary (`sha256` `e8632c6f7d351a9bd9030e64ae71fe1245153d5a527793c27df775358c655433`; our own patched build, not Strata's shipped engine). Build reproducibility is not a GPU correctness check.
 - **CPU tests on tree `51abbef0…`:** CTest passed 10/10, upstream's shared-prefix suite passed 52/52 (with copying off and on), expanded prefix-copy tests passed 54/54, Metal static checks passed 18/18, and both standalone unit tests (decode priority and prefix-copy switch parsing) passed.
-- **Preliminary native speed:** the 10-pair table above (preliminary pending correctness; flagged noisy only for >1 MB outside network traffic, with SE 0.02–0.15 % and stable halves).
-- **GPU correctness:** **[PENDING: GPU correctness check of the published v0.2.29 binary]** (window comparison ran first; slots, rings, native prefix, agent turn, and decode-priority answers pending—do not infer output parity from the timing run).
+- **Native speed:** the 10-pair table above (flagged noisy only for >1 MB outside network traffic, with SE 0.02–0.15 % and stable halves).
+- **GPU correctness check of the published `v0.2.29` binary** (our build, `sha256` `e8632c6f…`, 2026-12-11, normal use, not timed):
+  - **Frozen windows:** identical to our `v0.2.24` publication build in all 6 sampled cells (16 records each), with the switch off and on; the switch-on output equals one-token decoding.
+  - **Slots:** 7 of 7 identical on both the `SQ-20` and `T8` packs (instrumented build).
+  - **Long-context rings:** 20k (633 rows) and 32k (1,008 rows) pass on the release binary.
+  - **Prefix sharing (`STRATA_INK_PREFIX_COPY=1`):** 5 × 64 row hashes identical to cold reads; two clean cross-slot copies of 17,920 tokens.
+  - **Agent-turn short-read and decode-priority answers:** accepted (decode priority `k = 36` matched `k = 0` on 10 of 10).
+  - Not bit-identical to stock Strata `v0.2.29`: patches 1–41 reorder arithmetic and pass an accuracy gate instead (the strict comparison with stock is recorded for information); the accuracy gate against stock and GPQA/IFEval quality slice carry over from `v0.2.24` by this sampled equality and were not re-run. Two first attempts were stopped by our own test tooling, not by the build (one compared against the wrong baseline—stock instead of our `v0.2.24` release—and one parser didn't know a new log line); both were fixed, reviewed, and recorded in our notes, and the saved prefix-sharing run was re-judged offline.
 
 ## What was not checked on `v0.2.29`
 
 - **The accuracy gate against stock** (per-visit check, prefill byte-identity) and the **GPQA / IFEval quality slice** were run on `v0.2.24` only and were not re-run on `v0.2.29`.
 - **Any timing with the `T8-U6` pack**, and the **20k / 40k long-context timings**.
-- **The `v1.5` serving timings** (decode priority, short read, real-request shared prefix), beyond what the pending GPU correctness check covers.
+- **The `v1.5` serving timings** (decode priority, short read, real-request shared prefix), beyond the GPU correctness checks above (which were not timed).
 - **Cross-slot prefix copy combined with pictures or upstream's parked RAM/disk states on a real GPU backend** (CPU mock tests only; Metal does not implement parked RAM/disk states here).
-- **The newer `SQv2-20` pack file** (what a fresh Strata `v0.2.29` install downloads; the preliminary timing used the older `SQ-20` file).
+- **The newer `SQv2-20` pack file** (what a fresh Strata `v0.2.29` install downloads; the speed check used the older `SQ-20` file).
 - **`apply.sh` end to end** for this series, and running `v0.2.29` Control directly from a source checkout beyond a dry-run check.
 - **DSpark**, **DFlash 2**, **FP8 K/V**, **M5 Max**, and other Macs (same limits as the `v0.2.24` series).
 
