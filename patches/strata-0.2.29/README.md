@@ -41,23 +41,23 @@ Neither setting alone turns on automatic cross-slot sharing: the `v1.5` Control 
 
 ## Speed (2026-12-11)
 
-Measured on an M3 Max (64 GB), comparing our patched `v0.2.29` binary (`e8632c6f…`, `STRATA_INK_M_INVARIANT=1`) against our **pristine source-built** Strata `v0.2.29` (`0.1.77`, switch off) with stock `SQ-20` (`v0.2.21`/`v0.2.22` file), 10 alternating AB/BA pairs per run on the native synthetic `--bench` (`--draft off`, FP16 K/V). *(Baseline note: `v1.4.0`'s headline baseline was the installed official Strata `0.1.72` binary; here each gain is against our pristine source build of `v0.2.29`.)* All three runs were measured on an otherwise idle Mac, but flagged noisy by our strict >1 MB outside-network rule—even in the two evening runs with all our agents on hold (up to 37.7 MB in a counted pair of the engine+pack run and 43.6 MB in the kernels repeat; source unknown). Every case except 8-request decode in the evening repeat passed its own precision checks. Full tables in [docs/results.md](../../docs/results.md#the-patch-series-for-strata-v0229-v160).
+Measured on an M3 Max (64 GB), comparing our patched `v0.2.29` binary (`e8632c6f…`, `STRATA_INK_M_INVARIANT=1`) against our **pristine source-built** Strata `v0.2.29` (`0.1.77`, switch off) with stock `SQ-20` (`v0.2.21`/`v0.2.22` file), 10 alternating AB/BA pairs per run on the native synthetic `--bench` (`--draft off`, FP16 K/V). *(Baseline note: `v1.4.0`'s headline baseline was the installed official Strata `0.1.72` binary; here each gain is against our pristine source build of `v0.2.29`.)* All three runs were measured on an otherwise idle Mac, but flagged noisy by our strict >1 MB outside-network rule—even in the 22:29–23:25 UTC runs with all our agents on hold (up to 37.7 MB in a counted pair of the engine+pack run and 43.6 MB in the kernels repeat; most likely scheduled background jobs on this Mac (a regular ~3–6 MB upload every 5 minutes and a 37–43 MB download about every 30 minutes, matching no benchmark activity); not yet confirmed). Every case except 8 requests at once in the 22:49 UTC repeat passed its own precision checks. Full tables in [docs/results.md](../../docs/results.md#the-patch-series-for-strata-v0229-v160).
 
-- **Engine + pack headline (`SQ-20-T8-U6` vs pristine `v0.2.29` `SQ-20`, 10 pairs):**
+- **Engine + pack headline (`SQ-20-T8-U6` vs pristine `v0.2.29` `SQ-20`, 22:29–22:49 UTC, 10 pairs):**
   - Short decode (128 tok, 1 req): **+80.9 %** (`40.86 → 73.90 tok/s`, SE 0.23 %)
   - 10k decode (1 req): **+77.5 %** (`38.08 → 67.59 tok/s`, SE 0.10 %)
   - 10k prefill (1 req): **+18.1 %** (`831.9 → 982.3 tok/s`, SE 0.03 %)
-- **Kernels/engine only, same `SQ-20` pack (two 10-pair runs, morning / evening; 2/4/8-request rows include the parity switch's own effect; 8 requests speed only):**
+- **Kernels/engine only, same `SQ-20` pack (two 10-pair runs, 08:27–09:02 UTC / 22:49–23:25 UTC; 2/4/8-request rows include the parity switch's own effect; 8 requests speed only):**
   - Short decode (128 tok, 1 req): **+35.7 % / +35.9 %** (`40.83 → 55.42` / `40.81 → 55.46 tok/s`)
   - 10k decode (1 req): **+36.3 % / +36.4 %** (`38.13 → 51.97` / `38.10 → 51.95 tok/s`)
   - 10k prefill (1 req): **+18.0 % / +18.0 %** (`831.82 → 981.67` / `831.67 → 981.72 tok/s`)
-  - 2 / 4 / 8 concurrent requests (128 tok, aggregate decode): **+20.9 / +21.0 %**, **+20.2 / +20.3 %**, **+17.3 / +15.4 %** *(evening P8 **unstable**: failed its own SE/CV/halves checks)*
+  - 2 / 4 / 8 concurrent requests (128 tok, aggregate decode): **+20.9 / +21.0 %**, **+20.2 / +20.3 %**, **+17.3 / +15.4 %** *(22:49 UTC 8 requests at once **unstable**: failed its own SE/CV/halves checks)*
 
 ## What was checked on `v0.2.29`
 
 - **Clean apply & reproducible build:** applying `0001`–`0056` with `git am` onto Strata `v0.2.29` (commit `3f72fa282604…`) reproduces tree `51abbef049e6d2d634abd7253c5198e3e8fcb7c6`. Two independent builds of that patched tree on the same host and toolchain gave the exact same `0.1.77` binary (`sha256` `e8632c6f7d351a9bd9030e64ae71fe1245153d5a527793c27df775358c655433`; our own patched build, not Strata's shipped engine). Build reproducibility is not a GPU correctness check.
 - **CPU tests on tree `51abbef0…`:** CTest passed 10/10, upstream's shared-prefix suite passed 52/52 (with copying off and on), expanded prefix-copy tests passed 54/54, Metal static checks passed 18/18, and both standalone unit tests (decode priority and prefix-copy switch parsing) passed.
-- **Native speed:** the three 10-pair runs above (engine+pack `T8-U6` headline plus two same-`SQ-20` kernels runs; all flagged noisy for >1 MB outside network traffic from an unknown source, every case except evening P8 passing its own precision checks).
+- **Native speed:** the three 10-pair runs above (engine+pack `T8-U6` headline at 22:29 UTC plus two same-`SQ-20` kernels runs at 08:27 UTC and 22:49 UTC; all flagged noisy for >1 MB outside network traffic—most likely scheduled background jobs on this Mac (~3–6 MB every 5 min and 37–43 MB every ~30 min, not yet confirmed)—every case except 8 requests at once at 22:49 UTC passing its own precision checks).
 - **GPU correctness check of the published `v0.2.29` binary** (our build, `sha256` `e8632c6f…`, 2026-12-11, normal use, not timed):
   - **Frozen windows:** identical to our `v0.2.24` publication build in all 6 sampled cells (16 records each), with the switch off and on; the switch-on output equals one-token decoding.
   - **Slots:** 7 of 7 identical on both the `SQ-20` and `T8-U6` packs (instrumented build).
